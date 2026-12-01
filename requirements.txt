@@ -4,7 +4,6 @@ requests>=2.32.0
 openai>=1.30.0
 pandas>=2.2.2
 plotly>=5.22.0
-py3Dmol>=2.1.0
 python-docx>=1.1.2
 reportlab>=4.2.0
 openpyxl>=3.1.5

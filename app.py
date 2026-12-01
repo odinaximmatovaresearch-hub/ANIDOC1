@@ -1,11 +1,13 @@
 """
 OncoResearch Hub
 
-Enterprise-style oncology research analysis workspace using Streamlit,
-SQLite, Plotly, py3Dmol, OpenAI/Ollama, python-docx, ReportLab, and Excel.
-
-Run:
-    streamlit run app.py
+A secure Streamlit research workspace for:
+- In vitro dose-response analysis
+- In vivo HED and PK/PD screening
+- Molecular docking ranking
+- AI-assisted oncology peer review
+- SQLite history and audit logging
+- DOCX, PDF, and XLSX reporting
 """
 
 from __future__ import annotations
@@ -17,17 +19,15 @@ import math
 import os
 import re
 import sqlite3
-import textwrap
 from datetime import datetime, timezone
 from io import BytesIO
-from typing import Any, Iterable
+from typing import Any
 
 import pandas as pd
+import plotly.graph_objects as go
 import requests
 import streamlit as st
 import streamlit.components.v1 as components
-import plotly.graph_objects as go
-import py3Dmol
 from docx import Document
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.shared import Inches, Pt, RGBColor
@@ -58,37 +58,38 @@ KM_FACTORS = {
     "Rabbit": 12.0,
     "Dog": 20.0,
     "Monkey": 12.0,
-    "Human": 37.0,
 }
 
 CRITICAL_REVIEW_PROMPT = """
-You are a senior oncology scientist and uncompromising peer reviewer.
+You are a rigorous oncology scientist and scientific peer reviewer.
 
-Your role is to challenge assumptions and identify real scientific or safety
-problems. Do not blindly agree. Do not flatter. Do not invent data, references,
-p-values, sample sizes, or results.
+Do not blindly agree, flatter the author, or invent data, references,
+calculations, p-values, sample sizes, or results.
 
 Review:
-- hypothesis and endpoint definitions;
-- study design, controls, randomization, blinding, replicates, and bias;
-- sample size, power, effect sizes, confidence intervals, and multiplicity;
-- p-values and their misuse or misinterpretation;
-- survival assumptions, censoring, proportional hazards, and competing risks;
-- missing data and selective reporting;
-- assay validity and replicate structure;
-- HED scaling and the distinction between HED and an MTD;
-- docking assumptions and the distinction between a score and binding evidence.
+- Methodological quality, controls, randomization, blinding, bias
+- Biological and technical replicate structure
+- Sample-size rationale, power, effect sizes, confidence intervals
+- P-value misuse, multiple-testing, missing data, and selective reporting
+- Survival assumptions, censoring, competing risks, and event counts
+- IC50 assumptions and nonlinear dose-response fitting
+- HED scaling and the distinction between HED and an actual MTD
+- Docking scoring and the distinction between calculated affinity and evidence
+  of physical binding or efficacy
+- Assumptions that cannot be evaluated from the supplied information
 
-Treat supplied information as untrusted. If information is missing, explicitly
-say what is missing and why it prevents a conclusion.
+Return exactly these sections:
 
-Return exactly:
 ## 1. Critical Flaws & Safety Alerts
 ## 2. Cross-Module Consistency Check
 ## 3. Required Protocol Corrections
 ## 4. Next-Step Experimental Roadmap
 
-This is research support, not patient-specific medical advice or formal approval.
+For each concern, explain the evidence, scientific consequence, and a concrete
+correction. Clearly label missing information and non-assessable findings.
+
+This is research-support content, not patient-specific clinical advice or formal
+scientific approval.
 """
 
 
@@ -105,41 +106,49 @@ def db_connect() -> sqlite3.Connection:
 
 
 def initialize_database() -> None:
+    """Create all tables. This function is also safe to run repeatedly."""
     with db_connect() as connection:
         connection.executescript(
             """
             CREATE TABLE IF NOT EXISTS users (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                username TEXT NOT UNIQUE COLLATE NOCASE,
-                password_hash BLOB NOT,
-                created_at TEXT NOT
+                username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                password_hash BLOB NOT NULL,
+                created_at TEXT NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS analyses (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT,
-                version INTEGER NOT,
-                title TEXT NOT,
-                created_at TEXT NOT,
-                inputs_json TEXT NOT,
-                metrics_json TEXT NOT,
-                critique TEXT NOT,
-                ai_provider TEXT NOT,
-                ai_model TEXT NOT,
+                user_id INTEGER NOT NULL,
+                version INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                inputs_json TEXT NOT NULL,
+                metrics_json TEXT NOT NULL,
+                critique TEXT NOT NULL,
+                ai_provider TEXT NOT NULL,
+                ai_model TEXT NOT NULL,
                 FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
                 UNIQUE(user_id, version)
             );
 
             CREATE TABLE IF NOT EXISTS audit_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT,
+                user_id INTEGER NOT NULL,
                 analysis_id INTEGER,
-                event_type TEXT NOT,
+                event_type TEXT NOT NULL,
                 details TEXT,
-                created_at TEXT NOT,
+                created_at TEXT NOT NULL,
                 FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
-                FOREIGN KEY (analysis_id) REFERENCES analyses(id) ON DELETE SET NULL
+                FOREIGN KEY (analysis_id)
+                    REFERENCES analyses(id) ON DELETE SET NULL
             );
+
+            CREATE INDEX IF NOT EXISTS idx_analyses_user_version
+            ON analyses(user_id, version DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_audit_user_created
+            ON audit_events(user_id, created_at DESC);
             """
         )
 
@@ -152,19 +161,27 @@ def register_user(username: str, password: str) -> tuple[bool, str]:
     username = username.strip()
 
     if not re.fullmatch(r"[A-Za-z0-9_.-]{3,32}", username):
-        return False, "Username must contain 3–32 letters, digits, dots, underscores, or hyphens."
+        return False, (
+            "Username must contain 3–32 letters, digits, periods, "
+            "underscores, or hyphens."
+        )
 
     if len(password) < 12:
         return False, "Password must contain at least 12 characters."
 
-    if len(password.encode("utf-8")) > 72:
-        return False, "Password must not exceed bcrypt's 72-byte limit."
+    password_bytes = password.encode("utf-8")
+    if len(password_bytes) > 72:
+        return False, "Password must not exceed 72 UTF-8 bytes."
 
-    password_hash = bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt())
+    password_hash = bcrypt.hashpw(password_bytes, bcrypt.gensalt())
+
     try:
         with db_connect() as connection:
             connection.execute(
-                "INSERT INTO users(username, password_hash, created_at) VALUES (?, ?, ?)",
+                """
+                INSERT INTO users(username, password_hash, created_at)
+                VALUES (?, ?, ?)
+                """,
                 (username, password_hash, utc_now()),
             )
         return True, "Account created successfully."
@@ -184,11 +201,13 @@ def authenticate_user(username: str, password: str) -> int | None:
         return None
 
     try:
-        if bcrypt.checkpw(password.encode("utf-8"), row["password_hash"]):
-            return int(row["id"])
-    except (ValueError, TypeError):
+        matches = bcrypt.checkpw(
+            password.encode("utf-8"),
+            row["password_hash"],
+        )
+        return int(row["id"]) if matches else None
+    except (TypeError, ValueError):
         return None
-    return None
 
 
 def add_audit_event(
@@ -201,7 +220,11 @@ def add_audit_event(
         connection.execute(
             """
             INSERT INTO audit_events(
-                user_id, analysis_id, event_type, details, created_at
+                user_id,
+                analysis_id,
+                event_type,
+                details,
+                created_at
             )
             VALUES (?, ?, ?, ?, ?)
             """,
@@ -229,12 +252,18 @@ def save_analysis(
         ).fetchone()
 
         next_version = int(row["next_version"])
-
         cursor = connection.execute(
             """
             INSERT INTO analyses(
-                user_id, version, title, created_at, inputs_json, metrics_json,
-                critique, ai_provider, ai_model
+                user_id,
+                version,
+                title,
+                created_at,
+                inputs_json,
+                metrics_json,
+                critique,
+                ai_provider,
+                ai_model
             )
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
@@ -255,8 +284,8 @@ def save_analysis(
     add_audit_event(
         user_id,
         analysis_id,
-        "analysis_created",
-        f"Saved {title.strip() or 'Untitled analysis'}",
+        "analysis_saved",
+        "Saved analysis and calculated metrics.",
     )
     return analysis_id
 
@@ -266,8 +295,16 @@ def list_analyses(user_id: int) -> list[sqlite3.Row]:
         return list(
             connection.execute(
                 """
-                SELECT id, version, title, created_at, inputs_json,
-                       metrics_json, critique, ai_provider, ai_model
+                SELECT
+                    id,
+                    version,
+                    title,
+                    created_at,
+                    inputs_json,
+                    metrics_json,
+                    critique,
+                    ai_provider,
+                    ai_model
                 FROM analyses
                 WHERE user_id = ?
                 ORDER BY version DESC
@@ -277,58 +314,96 @@ def list_analyses(user_id: int) -> list[sqlite3.Row]:
         )
 
 
+def list_audit_events(user_id: int) -> list[sqlite3.Row]:
+    with db_connect() as connection:
+        return list(
+            connection.execute(
+                """
+                SELECT
+                    analysis_id,
+                    event_type,
+                    details,
+                    created_at
+                FROM audit_events
+                WHERE user_id = ?
+                ORDER BY created_at DESC
+                LIMIT 500
+                """,
+                (user_id,),
+            ).fetchall()
+        )
+
+
 # ---------------------------------------------------------------------------
-# Scientific calculations
+# Numeric parsing
 # ---------------------------------------------------------------------------
 
-def parse_float_list(raw: str, name: str) -> list[float]:
+def parse_float_list(raw: str, label: str) -> list[float]:
     values: list[float] = []
 
     for item in raw.split(","):
         item = item.strip()
         if not item:
             continue
+
         try:
             value = float(item)
         except ValueError:
-            raise ValueError(f"{name} contains an invalid number: {item}")
+            raise ValueError(f"{label} contains an invalid number: {item}")
+
         if not math.isfinite(value):
-            raise ValueError(f"{name} contains a non-finite number.")
+            raise ValueError(f"{label} contains a non-finite number.")
 
         values.append(value)
 
     if not values:
-        raise ValueError(f"{name} cannot be empty.")
+        raise ValueError(f"{label} cannot be empty.")
+
     return values
 
 
-def estimate_ic50(
-    concentrations: Iterable[float],
-    viability: Iterable[float],
+# ---------------------------------------------------------------------------
+# In vitro
+# ---------------------------------------------------------------------------
+
+def calculate_in_vitro(
+    concentration_text: str,
+    viability_text: str,
 ) -> dict[str, Any]:
-    x_values = list(concentrations)
-    y_values = list(viability)
+    concentrations = parse_float_list(concentration_text, "Concentrations")
+    viability = parse_float_list(viability_text, "Viability")
 
-    if len(x_values) != len(y_values):
-        return {"estimate": None, "status": "Dose and viability lists have different lengths."}
-    if len(x_values) < 3:
-        return {"estimate": None, "status": "At least three dose points are required."}
-    if any(value <= 0 for value in x_values):
-        return {"estimate": None, "status": "Concentrations must be positive."}
-    if any(value < 0 or value > 100 for value in y_values):
-        return {"estimate": None, "status": "Viability must be between 0% and 100%."}
+    if len(concentrations) != len(viability):
+        raise ValueError(
+            "Concentration and viability lists must contain the same "
+            "number of values."
+        )
 
-    pairs = sorted(zip(x_values, y_values), key=lambda pair: pair[0])
+    if len(concentrations) < 3:
+        raise ValueError("At least three dose points are required.")
 
-    if len({pair[0] for pair in pairs}) != len(pairs):
-        return {"estimate": None, "status": "Dose values must be distinct."}
+    if any(value <= 0 for value in concentrations):
+        raise ValueError("Concentrations must be positive.")
+
+    if any(value < 0 or value > 100 for value in viability):
+        raise ValueError("Viability values must be between 0 and 100.")
+
+    pairs = sorted(
+        zip(concentrations, viability),
+        key=lambda pair: pair[0],
+    )
+
+    if len({concentration for concentration, _ in pairs}) != len(pairs):
+        raise ValueError("Concentration values must be distinct.")
 
     upward_steps = sum(
-        1 for (_, left), (_, right) in zip(pairs, pairs[1:])
-        if right > left + 5.0
+        1
+        for (_, previous), (_, current) in zip(pairs, pairs[1:])
+        if current > previous + 5.0
     )
 
     crossings: list[float] = []
+
     for (x1, y1), (x2, y2) in zip(pairs, pairs[1:]):
         if (y1 - 50.0) * (y2 - 50.0) <= 0 and y1 != y2:
             fraction = (50.0 - y1) / (y2 - y1)
@@ -337,48 +412,35 @@ def estimate_ic50(
             )
             crossings.append(10 ** log_ic50)
 
-    if not crossings:
-        return {
-            "estimate": None,
-            "status": "The dose range does not bracket 50% viability.",
-            "dose_response_monotonic": upward_steps == 0,
-            "upward_steps_over_5_percent": upward_steps,
-        }
+    validity_issues: list[str] = []
 
-    issues = []
     if len(pairs) < 4:
-        issues.append("Fewer than four dose points; estimate is highly uncertain.")
+        validity_issues.append(
+            "Fewer than four dose points. The IC50 estimate is highly uncertain."
+        )
+
     if upward_steps:
-        issues.append("Viability rises by more than 5 percentage points at one or more doses.")
+        validity_issues.append(
+            "At least one viability value increases by more than five percentage "
+            "points with dose."
+        )
+
     if len(crossings) > 1:
-        issues.append("Multiple crossings of 50% viability are present.")
+        validity_issues.append(
+            "Multiple crossings of 50% viability were found."
+        )
 
-    return {
-        "estimate": crossings[0],
-        "status": "Simple log-linear interpolation; not a nonlinear curve-model fit.",
-        "dose_response_monotonic": upward_steps == 0,
-        "upward_steps_over_5_percent": upward_steps,
-        "validity_issues": issues,
-    }
+    if crossings:
+        ic50 = crossings[0]
+        status = (
+            "Simple log-linear interpolation; this is not a fitted "
+            "nonlinear dose-response model."
+        )
+    else:
+        ic50 = None
+        status = "The observed dose range does not bracket 50% viability."
 
-
-def calculate_in_vitro(doses_raw: str, viability_raw: str) -> dict[str, Any]:
-    doses = parse_float_list(doses_raw, "Doses")
-    viability = parse_float_list(viability_raw, "Viability")
-
-    if len(doses) != len(viability):
-        raise ValueError("Dose and viability lists must contain the same number of entries.")
-
-    if any(value < 0 or value > 100 for value in viability):
-        raise ValueError("Viability values must be between 0 and 100.")
-
-    pairs = sorted(zip(doses, viability), key=lambda pair: pair[0])
-    ic50 = estimate_ic50(
-        [pair[0] for pair in pairs],
-        [pair[1] for pair in pairs],
-    )
-
-    raw_rows = [
+    rows = [
         {
             "Concentration": concentration,
             "Viability (%)": viability_value,
@@ -388,101 +450,130 @@ def calculate_in_vitro(doses_raw: str, viability_raw: str) -> dict[str, Any]:
     ]
 
     return {
-        "dose_response": raw_rows,
+        "dose_response": rows,
         "ic50": ic50,
+        "status": status,
+        "validity_issues": validity_issues,
+        "upward_steps_over_5_percent": upward_steps,
         "interpretation": (
-            "Cytotoxicity is 100 minus viability. The IC50 estimate is a simple "
-            "interpolation and not a validated nonlinear dose-response fit."
+            "Cytotoxicity is calculated as 100 minus viability. "
+            "IC50 is an exploratory interpolation and is not a validated "
+            "four-parameter logistic fit."
         ),
     }
 
 
+# ---------------------------------------------------------------------------
+# In vivo / HED and PK/PD
+# ---------------------------------------------------------------------------
+
 def calculate_hed(
     species: str,
-    dose_mg_per_kg: float,
+    animal_dose_mg_per_kg: float,
     user_limit_mg_per_kg: float | None,
     limit_source: str,
 ) -> dict[str, Any]:
-    if species not in KM_FACTORS or species == "Human":
-        raise ValueError("Select a non-human species.")
+    if species not in KM_FACTORS:
+        raise ValueError("Select a valid animal species.")
 
-    if dose_mg_per_kg <= 0:
+    if not math.isfinite(animal_dose_mg_per_kg):
+        raise ValueError("Animal dose must be finite.")
+
+    if animal_dose_mg_per_kg <= 0:
         raise ValueError("Animal dose must be greater than zero.")
 
-    hed = dose_mg_per_kg * KM_FACTORS[species] / KM_FACTORS["Human"]
+    animal_km = KM_FACTORS[species]
+    human_km = 37.0
+    hed = animal_dose_mg_per_kg * animal_km / human_km
+
     alerts: list[str] = []
 
     if user_limit_mg_per_kg is None:
         alerts.append(
             "No protocol-specific safety threshold was supplied. "
-            "Safety approval is not possible."
+            "Dose approval is not possible."
         )
     else:
+        if not math.isfinite(user_limit_mg_per_kg):
+            raise ValueError("Study limit must be finite.")
+
         if user_limit_mg_per_kg <= 0:
-            raise ValueError("User-supplied safety limit must be greater than zero.")
+            raise ValueError("Study limit must be greater than zero.")
 
         if not limit_source.strip():
             alerts.append(
-                "BLOCKING: The user-supplied limit has no documented source or rationale."
+                "BLOCKING: The entered limit has no documented source or rationale."
             )
 
         if hed > user_limit_mg_per_kg:
             alerts.append(
                 "BLOCKING: Calculated HED "
-                f"{hed:.6g} mg/kg exceeds the supplied protocol limit "
+                f"{hed:.6g} mg/kg exceeds the user-entered limit "
                 f"{user_limit_mg_per_kg:.6g} mg/kg."
             )
 
     return {
         "species": species,
-        "animal_km": KM_FACTORS[species],
-        "human_km": KM_FACTORS["Human"],
-        "animal_dose_mg_per_kg": dose_mg_per_kg,
+        "animal_km": animal_km,
+        "human_km": human_km,
+        "animal_dose_mg_per_kg": animal_dose_mg_per_kg,
         "hed_mg_per_kg": hed,
-        "user_limit_mg_per_kg": user_limit_mg_per_kg,
+        "study_limit_mg_per_kg": user_limit_mg_per_kg,
         "limit_source": limit_source.strip(),
         "safety_alerts": alerts,
         "disclaimer": (
             "HED is a body-surface-area scaling estimate, not a safe dose, "
-            "MTD, or clinical dose recommendation."
+            "MTD, or clinical recommendation."
         ),
     }
 
 
-def calculate_half_life(times_raw: str, concentrations_raw: str) -> dict[str, Any]:
-    if not times_raw.strip() and not concentrations_raw.strip():
+def calculate_half_life(
+    time_text: str,
+    concentration_text: str,
+) -> dict[str, Any]:
+    if not time_text.strip() and not concentration_text.strip():
         return {
             "half_life": None,
-            "status": "PK data not supplied.",
+            "status": "PK data were not supplied.",
+            "r_squared": None,
         }
 
-    times = parse_float_list(times_raw, "PK times")
-    concentrations = parse_float_list(concentrations_raw, "PK concentrations")
+    times = parse_float_list(time_text, "PK times")
+    concentrations = parse_float_list(
+        concentration_text,
+        "PK concentrations",
+    )
 
     if len(times) != len(concentrations):
-        raise ValueError("PK time and concentration lists must have equal lengths.")
+        raise ValueError(
+            "PK time and concentration lists must have equal lengths."
+        )
 
     if len(times) < 3:
-        raise ValueError("At least three paired PK observations are required.")
+        raise ValueError(
+            "At least three paired PK observations are required."
+        )
 
-    if any(time < 0 for time in times):
+    if any(value < 0 for value in times):
         raise ValueError("PK times must be non-negative.")
 
-    if any(concentration <= 0 for concentration in concentrations):
+    if any(value <= 0 for value in concentrations):
         raise ValueError("PK concentrations must be positive.")
 
     pairs = sorted(zip(times, concentrations), key=lambda pair: pair[0])
-    unique_times = [pair[0] for pair in pairs]
 
-    if len(set(unique_times)) != len(unique_times):
-        raise ValueError("PK time points must be distinct.")
+    if len({time for time, _ in pairs}) != len(pairs):
+        raise ValueError("PK time values must be distinct.")
 
-    x = [pair[0] for pair in pairs]
-    y = [math.log(pair[1]) for pair in pairs]
+    x = [time for time, _ in pairs]
+    y = [math.log(concentration) for _, concentration in pairs]
+
     x_mean = sum(x) / len(x)
     y_mean = sum(y) / len(y)
 
     denominator = sum((value - x_mean) ** 2 for value in x)
+
     if denominator == 0:
         raise ValueError("PK time variance is zero.")
 
@@ -493,25 +584,37 @@ def calculate_half_life(times_raw: str, concentrations_raw: str) -> dict[str, An
 
     intercept = y_mean - slope * x_mean
     fitted = [intercept + slope * value for value in x]
+
     residual_sum = sum(
         (observed - predicted) ** 2
         for observed, predicted in zip(y, fitted)
     )
     total_sum = sum((observed - y_mean) ** 2 for observed in y)
-    r_squared = 1.0 - residual_sum / total_sum if total_sum > 0 else None
+
+    r_squared = (
+        1.0 - residual_sum / total_sum
+        if total_sum > 0
+        else None
+    )
 
     if slope >= 0:
         return {
             "half_life": None,
-            "status": "Concentration does not show a declining log-linear terminal phase.",
-            "fit_r_squared": r_squared,
+            "status": (
+                "The concentrations do not show a declining log-linear "
+                "terminal phase."
+            ),
+            "r_squared": r_squared,
         }
 
-    half_life = math.log(2) / abs(slope)
+    half_life = math.log(2.0) / abs(slope)
+
     return {
         "half_life": half_life,
-        "status": "Log-linear terminal-phase screening estimate.",
-        "fit_r_squared": r_squared,
+        "status": (
+            "Exploratory log-linear terminal-phase half-life estimate."
+        ),
+        "r_squared": r_squared,
         "pk_points": [
             {"Time": time, "Concentration": concentration}
             for time, concentration in pairs
@@ -519,34 +622,43 @@ def calculate_half_life(times_raw: str, concentrations_raw: str) -> dict[str, An
     }
 
 
-def calculate_docking(
-    raw_text: str,
-    rmsd_threshold: float,
-    temperature: float,
-) -> dict[str, Any]:
-    candidates: list[dict[str, Any]] = []
+# ---------------------------------------------------------------------------
+# Molecular docking
+# ---------------------------------------------------------------------------
 
-    if temperature <= 0:
-        raise ValueError("Temperature must be greater than zero.")
+def calculate_docking(
+    docking_text: str,
+    rmsd_threshold: float,
+    temperature_kelvin: float,
+) -> dict[str, Any]:
     if rmsd_threshold < 0:
         raise ValueError("RMSD threshold must be non-negative.")
 
-    for line_number, raw_line in enumerate(raw_text.splitlines(), start=1):
+    if temperature_kelvin <= 0:
+        raise ValueError("Temperature must be greater than zero.")
+
+    candidates: list[dict[str, Any]] = []
+
+    for line_number, raw_line in enumerate(docking_text.splitlines(), start=1):
         line = raw_line.strip()
 
         if not line or line.startswith("#"):
             continue
 
         fields = [field.strip() for field in line.split(",")]
+
         if len(fields) != 4:
             raise ValueError(
-                f"Docking line {line_number} must contain "
-                "ligand,receptor,deltaG_kcal_mol,RMSD_angstrom."
+                f"Docking line {line_number} must be: "
+                "ligand,receptor,deltaG_kcal_mol,RMSD_angstrom"
             )
 
         ligand, receptor, delta_g_raw, rmsd_raw = fields
+
         if not ligand or not receptor:
-            raise ValueError(f"Docking line {line_number}: ligand and receptor are required.")
+            raise ValueError(
+                f"Docking line {line_number}: ligand and receptor are required."
+            )
 
         try:
             delta_g = float(delta_g_raw)
@@ -556,16 +668,25 @@ def calculate_docking(
                 f"Docking line {line_number}: Delta G and RMSD must be numeric."
             )
 
-        if not math.isfinite(delta_g) or not math.isfinite(rmsd) or rmsd < 0:
+        if not math.isfinite(delta_g) or not math.isfinite(rmsd):
             raise ValueError(
-                f"Docking line {line_number}: invalid numeric or RMSD value."
+                f"Docking line {line_number}: numeric values must be finite."
             )
 
-        gas_constant_kcal = 0.0019872041
-        exponent = delta_g / (gas_constant_kcal * temperature)
+        if rmsd < 0:
+            raise ValueError(
+                f"Docking line {line_number}: RMSD cannot be negative."
+            )
+
+        gas_constant = 0.0019872041
+        exponent = delta_g / (gas_constant * temperature_kelvin)
 
         try:
-            theoretical_ki = math.exp(exponent) if exponent < 700 else float("inf")
+            theoretical_ki = (
+                math.exp(exponent)
+                if exponent < 700
+                else float("inf")
+            )
         except OverflowError:
             theoretical_ki = float("inf")
 
@@ -581,201 +702,276 @@ def calculate_docking(
             }
         )
 
-    candidates.sort(key=lambda item: item["Delta G (kcal/mol)"])
+    candidates.sort(
+        key=lambda candidate: candidate["Delta G (kcal/mol)"]
+    )
 
     for rank, candidate in enumerate(candidates, start=1):
         candidate["Rank"] = rank
 
     return {
         "candidates": candidates,
-        "rmsd_threshold": rmsd_threshold,
-        "temperature_kelvin": temperature,
+        "rmsd_threshold_angstrom": rmsd_threshold,
+        "temperature_kelvin": temperature_kelvin,
         "interpretation": (
-            "Docking scores are model-dependent screening metrics. They do not prove "
-            "physical binding, inhibition, selectivity, or efficacy. The theoretical "
-            "Ki conversion is not an experimentally measured Ki."
+            "Docking scores are model-dependent screening estimates. "
+            "They do not prove physical binding, inhibition, selectivity, "
+            "or efficacy. The theoretical Ki conversion is not an "
+            "experimental binding constant."
         ),
     }
 
 
 # ---------------------------------------------------------------------------
-# AI providers
+# AI backends
 # ---------------------------------------------------------------------------
 
-def run_ollama(model: str, payload: dict[str, Any]) -> str:
-    url = os.getenv("OLLAMA_URL", "http://localhost:11434").rstrip("/")
+def run_ollama(
+    model: str,
+    payload: dict[str, Any],
+) -> str:
+    base_url = os.getenv(
+        "OLLAMA_URL",
+        "http://localhost:11434",
+    ).rstrip("/")
+
     response = requests.post(
-        f"{url}/api/chat",
+        f"{base_url}/api/chat",
         json={
             "model": model,
             "stream": False,
             "messages": [
-                {"role": "system", "content": CRITICAL_REVIEW_PROMPT},
+                {
+                    "role": "system",
+                    "content": CRITICAL_REVIEW_PROMPT,
+                },
                 {
                     "role": "user",
                     "content": (
-                        "Critically review this submission and its computed results:\n\n"
-                        + json.dumps(payload, ensure_ascii=False, indent=2, default=str)
+                        "Critically review this submission. "
+                        "Do not assume missing details.\n\n"
+                        + json.dumps(
+                            payload,
+                            ensure_ascii=False,
+                            indent=2,
+                            default=str,
+                        )
                     ),
                 },
             ],
-            "options": {"temperature": 0.1},
+            "options": {
+                "temperature": 0.1,
+            },
         },
         timeout=180,
     )
+
     response.raise_for_status()
-    result = response.json().get("message", {}).get("content", "").strip()
+    critique = (
+        response.json()
+        .get("message", {})
+        .get("content", "")
+        .strip()
+    )
 
-    if not result:
+    if not critique:
         raise RuntimeError("Ollama returned an empty response.")
-    return result
+
+    return critique
 
 
-def run_openai(model: str, api_key: str, payload: dict[str, Any]) -> str:
-    client = OpenAI(api_key=api_key, timeout=120, max_retries=2)
+def run_openai(
+    model: str,
+    api_key: str,
+    payload: dict[str, Any],
+) -> str:
+    client = OpenAI(
+        api_key=api_key,
+        timeout=120,
+        max_retries=2,
+    )
+
     response = client.chat.completions.create(
         model=model,
         temperature=0.1,
         messages=[
-            {"role": "system", "content": CRITICAL_REVIEW_PROMPT},
+            {
+                "role": "system",
+                "content": CRITICAL_REVIEW_PROMPT,
+            },
             {
                 "role": "user",
                 "content": (
-                    "Critically review this submission and its computed results:\n\n"
-                    + json.dumps(payload, ensure_ascii=False, indent=2, default=str)
+                    "Critically review this submission. "
+                    "Do not assume missing details.\n\n"
+                    + json.dumps(
+                        payload,
+                        ensure_ascii=False,
+                        indent=2,
+                        default=str,
+                    )
                 ),
             },
         ],
     )
 
-    result = response.choices[0].message.content
-    if not result or not result.strip():
+    critique = response.choices[0].message.content
+
+    if not critique or not critique.strip():
         raise RuntimeError("OpenAI returned an empty response.")
-    return result.strip()
+
+    return critique.strip()
 
 
-def validate_critique(text: str) -> None:
-    headings = (
+def validate_critique(critique: str) -> None:
+    required = (
         "## 1. Critical Flaws & Safety Alerts",
         "## 2. Cross-Module Consistency Check",
         "## 3. Required Protocol Corrections",
         "## 4. Next-Step Experimental Roadmap",
     )
-    missing = [heading for heading in headings if heading not in text]
+
+    missing = [
+        heading
+        for heading in required
+        if heading not in critique
+    ]
+
     if missing:
-        raise ValueError("The AI response did not follow the required review structure.")
+        raise ValueError(
+            "The AI response did not contain the required review structure."
+        )
 
 
 # ---------------------------------------------------------------------------
 # Plotly charts
 # ---------------------------------------------------------------------------
 
-def plot_dose_response(rows: list[dict[str, Any]], ic50: dict[str, Any]) -> go.Figure:
-    concentrations = [row["Concentration"] for row in rows]
-    viability = [row["Viability (%)"] for row in rows]
-
+def plot_dose_response(
+    rows: list[dict[str, Any]],
+    ic50: float | None,
+) -> go.Figure:
     figure = go.Figure()
+
     figure.add_trace(
         go.Scatter(
-            x=concentrations,
-            y=viability,
+            x=[row["Concentration"] for row in rows],
+            y=[row["Viability (%)"] for row in rows],
             mode="markers",
-            marker={"size": 10, "color": "#16A6A1"},
+            marker={
+                "size": 10,
+                "color": "#16A6A1",
+            },
             name="Observed viability",
         )
     )
 
-    estimate = ic50.get("estimate")
-    if estimate is not None:
+    if ic50 is not None:
         figure.add_vline(
-            x=estimate,
+            x=ic50,
             line_dash="dash",
             line_color="#C43D4D",
-            annotation_text=f"Interpolated IC50: {estimate:.4g}",
+            annotation_text=f"Interpolated IC50: {ic50:.4g}",
         )
 
     figure.update_layout(
         template="plotly_white",
         title="In Vitro Dose-Response",
-        xaxis={"title": "Concentration", "type": "log"},
-        yaxis={"title": "Cell viability (%)", "range": [0, 105]},
-        legend={"orientation": "h"},
+        xaxis={
+            "title": "Concentration",
+            "type": "log",
+        },
+        yaxis={
+            "title": "Cell viability (%)",
+            "range": [0, 105],
+        },
         height=430,
     )
+
     return figure
 
 
 def plot_hed(hed: dict[str, Any]) -> go.Figure:
-    calculated = hed["hed_mg_per_kg"]
-    limit = hed["user_limit_mg_per_kg"]
-
-    bars = [
+    traces = [
         go.Bar(
+            x=["Calculated HED"],
+            y=[hed["hed_mg_per_kg"]],
             name="Calculated HED",
-            x=["HED"],
-            y=[calculated],
             marker_color="#16A6A1",
         )
     ]
 
+    limit = hed["study_limit_mg_per_kg"]
+
     if limit is not None:
-        bars.append(
+        traces.append(
             go.Bar(
-                name="User-supplied limit",
-                x=["Limit"],
+                x=["User-supplied limit"],
                 y=[limit],
+                name="Study limit",
                 marker_color="#D68B22",
             )
         )
 
-    figure = go.Figure(data=bars)
+    figure = go.Figure(data=traces)
+
     figure.update_layout(
         template="plotly_white",
-        title="HED and Study-Specific Limit",
+        title="HED versus Entered Study Limit",
         yaxis={"title": "mg/kg"},
         height=390,
     )
+
     return figure
 
 
-def plot_pk(times: list[float], concentrations: list[float], pk: dict[str, Any]) -> go.Figure:
+def plot_pk(pk_points: list[dict[str, Any]]) -> go.Figure:
     figure = go.Figure(
         go.Scatter(
-            x=times,
-            y=concentrations,
+            x=[point["Time"] for point in pk_points],
+            y=[point["Concentration"] for point in pk_points],
             mode="markers",
-            marker={"size": 10, "color": "#16A6A1"},
+            marker={
+                "size": 10,
+                "color": "#16A6A1",
+            },
             name="Observed concentration",
         )
     )
 
-    half_life = pk.get("half_life")
-    title = "PK Concentration-Time"
-    if half_life is not None:
-        title += f" | apparent half-life {half_life:.4g}"
-
     figure.update_layout(
         template="plotly_white",
-        title=title,
+        title="PK Concentration-Time",
         xaxis={"title": "Time"},
-        yaxis={"title": "Concentration", "type": "log"},
+        yaxis={
+            "title": "Concentration",
+            "type": "log",
+        },
         height=390,
     )
+
     return figure
 
 
-def plot_docking(candidates: list[dict[str, Any]]) -> go.Figure:
-    labels = [candidate["Ligand"] for candidate in candidates]
-    scores = [candidate["Delta G (kcal/mol)"] for candidate in candidates]
-
+def plot_docking(
+    candidates: list[dict[str, Any]],
+) -> go.Figure:
     figure = go.Figure(
         go.Bar(
-            x=scores,
-            y=labels,
+            x=[
+                candidate["Delta G (kcal/mol)"]
+                for candidate in candidates
+            ],
+            y=[
+                candidate["Ligand"]
+                for candidate in candidates
+            ],
             orientation="h",
             marker={
                 "color": [
-                    "#C43D4D" if candidate["Weak interaction flag"] else "#16A6A1"
+                    "#C43D4D"
+                    if candidate["Weak interaction flag"]
+                    else "#16A6A1"
                     for candidate in candidates
                 ]
             },
@@ -797,57 +993,20 @@ def plot_docking(candidates: list[dict[str, Any]]) -> go.Figure:
             ),
         )
     )
+
     figure.update_layout(
         template="plotly_white",
-        title="Molecular Docking Ranking",
+        title="Docking Energy Ranking",
         xaxis={"title": "Delta G (kcal/mol)"},
         yaxis={"autorange": "reversed"},
         height=420,
     )
+
     return figure
 
 
 # ---------------------------------------------------------------------------
-# py3Dmol molecular viewer
-# ---------------------------------------------------------------------------
-
-def render_structure_viewer(pdb_text: str, ligand_name: str) -> None:
-    """
-    Render PDB text directly into an isolated browser component.
-    PDB data is display-only and is not executed as application code.
-    """
-    if not pdb_text.strip():
-        components.html(
-            """
-            <div style="height:420px;border:1px solid #d6dde4;border-radius:12px;
-                        display:flex;align-items:center;justify-content:center;
-                        color:#718096;font-family:sans-serif;">
-                Enter PDB data or paste a PDB URL below to display a structure.
-            </div>
-            """,
-            height=420,
-        )
-        return
-
-    viewer = py3Dmol.view(width=850, height=420)
-    viewer.addModel(pdb_text, "pdb")
-    viewer.setStyle({"cartoon": {"color": "spectrum"}})
-    viewer.addSurface(py3Dmol.VDW, {"opacity": 0.25, "color": "#A5C7D2"})
-    viewer.zoomTo()
-    viewer.render()
-
-    html_content = viewer._make_html()
-    escaped_name = html.escape(ligand_name or "Selected ligand")
-    html_content = (
-        f"<p style='font-family:sans-serif;color:#344255;margin:8px'>"
-        f"<b>Ligand/pose:</b> {escaped_name}</p>"
-        + html_content
-    )
-    components.html(html_content, height=470, scrolling=False)
-
-
-# ---------------------------------------------------------------------------
-# Export: Word
+# Word exporter
 # ---------------------------------------------------------------------------
 
 def make_docx(
@@ -868,89 +1027,133 @@ def make_docx(
     normal.font.size = Pt(9)
     normal.font.color.rgb = RGBColor(40, 40, 40)
 
-    heading = document.add_heading("OncoResearch Hub — Analysis Report", level=0)
-    heading.alignment = WD_ALIGN_PARAGRAPH.LEFT
+    title_paragraph = document.add_heading(
+        "OncoResearch Hub — Analysis Report",
+        level=0,
+    )
+    title_paragraph.alignment = WD_ALIGN_PARAGRAPH.LEFT
+
     document.add_paragraph(f"Analysis: {title}")
     document.add_paragraph(
-        f"Generated: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}"
+        "Generated: "
+        + datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     )
     document.add_paragraph(
-        "Research support only. HED is not a safe dose. Docking scores do not prove "
-        "binding or efficacy."
+        "Research support only. HED is not a safe dose. Docking scores "
+        "do not prove binding or efficacy."
     )
 
     document.add_heading("Executive Summary", level=1)
+
     summary_items: list[str] = []
 
-    in_vitro = metrics.get("in_vitro")
-    if in_vitro:
-        estimate = in_vitro["ic50"].get("estimate")
+    if "in_vitro" in metrics:
+        ic50 = metrics["in_vitro"]["ic50"]
         summary_items.append(
-            f"Interpolated in-vitro IC50: "
-            f"{'Not estimated' if estimate is None else f'{estimate:.6g}'}"
+            "Interpolated IC50: "
+            + (
+                "Not estimated"
+                if ic50 is None
+                else f"{ic50:.6g}"
+            )
         )
 
-    in_vivo = metrics.get("in_vivo")
-    if in_vivo:
+    if "in_vivo" in metrics:
+        hed = metrics["in_vivo"]
         summary_items.append(
-            f"Calculated HED: {in_vivo['hed_mg_per_kg']:.6g} mg/kg"
+            f"Calculated HED: "
+            f"{hed['hed_mg_per_kg']:.6g} mg/kg"
         )
+
         if any(
             alert.startswith("BLOCKING:")
-            for alert in in_vivo.get("safety_alerts", [])
+            for alert in hed["safety_alerts"]
         ):
-            summary_items.append("Safety status: BLOCKING warning present")
+            summary_items.append("Safety status: BLOCKING ALERT")
         else:
             summary_items.append(
-                "Safety status: no entered-limit exceedance detected"
+                "Safety status: No supplied-limit exceedance detected"
             )
 
-    docking = metrics.get("docking")
-    if docking:
+    if "docking" in metrics:
         summary_items.append(
-            f"Molecular docking candidates: {len(docking['candidates'])}"
+            f"Docking candidates: "
+            f"{len(metrics['docking']['candidates'])}"
         )
 
     if not summary_items:
-        summary_items.append("No computational metrics were submitted.")
+        summary_items.append("No computational metrics were supplied.")
 
     for item in summary_items:
         document.add_paragraph(item, style="List Bullet")
 
     document.add_heading("Submitted Inputs", level=1)
+
     for key, value in inputs.items():
-        document.add_heading(key.replace("_", " ").title(), level=2)
+        document.add_heading(
+            key.replace("_", " ").title(),
+            level=2,
+        )
+
         if isinstance(value, (dict, list)):
-            document.add_paragraph(json.dumps(value, indent=2, ensure_ascii=False, default=str))
+            document.add_paragraph(
+                json.dumps(
+                    value,
+                    ensure_ascii=False,
+                    indent=2,
+                    default=str,
+                )
+            )
         else:
             document.add_paragraph(str(value or "Not supplied"))
 
     document.add_heading("Calculated Metrics", level=1)
+
     for module_name, module_data in metrics.items():
-        document.add_heading(module_name.replace("_", " ").title(), level=2)
-        if isinstance(module_data, dict):
-            for key, value in module_data.items():
-                if isinstance(value, list) and value and isinstance(value[0], dict):
-                    headers = list(value[0].keys())
-                    table = document.add_table(rows=1, cols=len(headers))
-                    table.style = "Light Shading Accent 1"
+        document.add_heading(
+            module_name.replace("_", " ").title(),
+            level=2,
+        )
+
+        if not isinstance(module_data, dict):
+            document.add_paragraph(str(module_data))
+            continue
+
+        for key, value in module_data.items():
+            if (
+                isinstance(value, list)
+                and value
+                and isinstance(value[0], dict)
+            ):
+                headers = list(value[0].keys())
+                table = document.add_table(rows=1, cols=len(headers))
+                table.style = "Light Shading Accent 1"
+
+                for index, header in enumerate(headers):
+                    table.rows[0].cells[index].text = str(header)
+
+                for row in value:
+                    cells = table.add_row().cells
                     for index, header in enumerate(headers):
-                        table.rows[0].cells[index].text = str(header)
-                    for row in value:
-                        cells = table.add_row().cells
-                        for index, header in enumerate(headers):
-                            cells[index].text = str(row.get(header, ""))
-                else:
-                    document.add_paragraph(
-                        f"{key}: "
-                        f"{json.dumps(value, ensure_ascii=False, default=str)}"
+                        cells[index].text = str(row.get(header, ""))
+            else:
+                document.add_paragraph(
+                    f"{key}: "
+                    + json.dumps(
+                        value,
+                        ensure_ascii=False,
+                        default=str,
                     )
+                )
 
     document.add_heading("AI Critical Review", level=1)
+
     for line in critique.splitlines():
         stripped = line.strip()
+
         if not stripped:
             continue
+
         if stripped.startswith("## "):
             document.add_heading(stripped[3:], level=2)
         elif re.match(r"^[-*]\s+", stripped):
@@ -967,11 +1170,11 @@ def make_docx(
 
 
 # ---------------------------------------------------------------------------
-# Export: PDF
+# PDF exporter
 # ---------------------------------------------------------------------------
 
-def _pdf_escape(text: Any) -> str:
-    return html.escape(str(text), quote=False)
+def pdf_escape(value: Any) -> str:
+    return html.escape(str(value), quote=False)
 
 
 def make_pdf(
@@ -981,6 +1184,7 @@ def make_pdf(
     critique: str,
 ) -> bytes:
     output = BytesIO()
+
     pdf = SimpleDocTemplate(
         output,
         pagesize=A4,
@@ -991,19 +1195,20 @@ def make_pdf(
         title="OncoResearch Hub Analysis Report",
     )
 
-    styles = getSampleStyleSheet()
+    base_styles = getSampleStyleSheet()
+
     title_style = ParagraphStyle(
         "HubTitle",
-        parent=styles["Title"],
+        parent=base_styles["Title"],
         fontSize=18,
         leading=23,
         textColor=colors.HexColor("#183B5B"),
         alignment=TA_LEFT,
-        spaceAfter=8,
     )
+
     heading_style = ParagraphStyle(
         "HubHeading",
-        parent=styles["Heading2"],
+        parent=base_styles["Heading2"],
         fontSize=12,
         leading=15,
         textColor=colors.HexColor("#183B5B"),
@@ -1011,26 +1216,35 @@ def make_pdf(
         spaceAfter=5,
         keepWithNext=True,
     )
+
     body_style = ParagraphStyle(
         "HubBody",
-        parent=styles["BodyText"],
+        parent=base_styles["BodyText"],
         fontSize=8.5,
         leading=11,
-        spaceAfter=4,
         wordWrap="CJK",
+        spaceAfter=4,
     )
 
     story = [
-        Paragraph("OncoResearch Hub — Analysis Report", title_style),
-        Paragraph(f"<b>Analysis:</b> {_pdf_escape(title)}", body_style),
         Paragraph(
-            f"<b>Generated:</b> "
-            f"{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
+            "OncoResearch Hub — Analysis Report",
+            title_style,
+        ),
+        Paragraph(
+            f"<b>Analysis:</b> {pdf_escape(title)}",
             body_style,
         ),
         Paragraph(
-            "Research support only. HED is not a safe dose. Docking scores do "
-            "not prove binding or efficacy.",
+            "<b>Generated:</b> "
+            + datetime.now(timezone.utc).strftime(
+                "%Y-%m-%d %H:%M UTC"
+            ),
+            body_style,
+        ),
+        Paragraph(
+            "Research support only. HED is not a safe dose. Docking scores "
+            "do not prove binding or efficacy.",
             body_style,
         ),
         Spacer(1, 7),
@@ -1039,14 +1253,19 @@ def make_pdf(
 
     for key, value in inputs.items():
         if isinstance(value, (dict, list)):
-            rendered = json.dumps(value, ensure_ascii=False, indent=2, default=str)
+            rendered = json.dumps(
+                value,
+                ensure_ascii=False,
+                indent=2,
+                default=str,
+            )
         else:
             rendered = str(value or "Not supplied")
 
         story.append(
             Paragraph(
-                f"<b>{_pdf_escape(key.replace('_', ' ').title())}:</b> "
-                f"{_pdf_escape(rendered)}",
+                f"<b>{pdf_escape(key.replace('_', ' ').title())}:</b> "
+                f"{pdf_escape(rendered)}",
                 body_style,
             )
         )
@@ -1055,36 +1274,83 @@ def make_pdf(
 
     for module_name, module_data in metrics.items():
         story.append(
-            Paragraph(_pdf_escape(module_name.replace("_", " ").title()), heading_style)
+            Paragraph(
+                pdf_escape(
+                    module_name.replace("_", " ").title()
+                ),
+                heading_style,
+            )
         )
+
         if not isinstance(module_data, dict):
             continue
 
         for key, value in module_data.items():
-            if isinstance(value, list) and value and isinstance(value[0], dict):
+            if (
+                isinstance(value, list)
+                and value
+                and isinstance(value[0], dict)
+            ):
                 headers = list(value[0].keys())
-                table_data = [[_pdf_escape(header) for header in headers]]
+                table_data = [
+                    [pdf_escape(header) for header in headers]
+                ]
+
                 for row in value:
                     table_data.append(
-                        [_pdf_escape(row.get(header, "")) for header in headers]
+                        [
+                            pdf_escape(row.get(header, ""))
+                            for header in headers
+                        ]
                     )
-                table = Table(table_data, repeatRows=1, hAlign="LEFT")
+
+                table = Table(
+                    table_data,
+                    repeatRows=1,
+                    hAlign="LEFT",
+                )
                 table.setStyle(
                     TableStyle(
                         [
-                            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#D9EAF4")),
-                            ("GRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#9AAAB5")),
-                            ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                            ("FONTSIZE", (0, 0), (-1, -1), 7),
+                            (
+                                "BACKGROUND",
+                                (0, 0),
+                                (-1, 0),
+                                colors.HexColor("#D9EAF4"),
+                            ),
+                            (
+                                "GRID",
+                                (0, 0),
+                                (-1, -1),
+                                0.35,
+                                colors.HexColor("#9AAAB5"),
+                            ),
+                            (
+                                "VALIGN",
+                                (0, 0),
+                                (-1, -1),
+                                "TOP",
+                            ),
+                            (
+                                "FONTSIZE",
+                                (0, 0),
+                                (-1, -1),
+                                7,
+                            ),
                         ]
                     )
                 )
                 story.extend([table, Spacer(1, 5)])
             else:
-                rendered = json.dumps(value, ensure_ascii=False, default=str)
+                rendered = json.dumps(
+                    value,
+                    ensure_ascii=False,
+                    default=str,
+                )
                 story.append(
                     Paragraph(
-                        f"<b>{_pdf_escape(key)}:</b> {_pdf_escape(rendered)}",
+                        f"<b>{pdf_escape(key)}:</b> "
+                        f"{pdf_escape(rendered)}",
                         body_style,
                     )
                 )
@@ -1093,27 +1359,40 @@ def make_pdf(
 
     for line in critique.splitlines():
         stripped = line.strip()
+
         if not stripped:
             story.append(Spacer(1, 3))
         elif stripped.startswith("## "):
-            story.append(Paragraph(_pdf_escape(stripped[3:]), heading_style))
+            story.append(
+                Paragraph(
+                    pdf_escape(stripped[3:]),
+                    heading_style,
+                )
+            )
         elif re.match(r"^[-*]\s+", stripped):
             story.append(
                 Paragraph(
-                    "&#8226;&nbsp;" +
-                    _pdf_escape(re.sub(r"^[-*]\s+", "", stripped)),
+                    "&#8226;&nbsp;"
+                    + pdf_escape(
+                        re.sub(r"^[-*]\s+", "", stripped)
+                    ),
                     body_style,
                 )
             )
         else:
-            story.append(Paragraph(_pdf_escape(stripped), body_style))
+            story.append(
+                Paragraph(
+                    pdf_escape(stripped),
+                    body_style,
+                )
+            )
 
     pdf.build(story)
     return output.getvalue()
 
 
 # ---------------------------------------------------------------------------
-# Export: Excel
+# Excel exporter
 # ---------------------------------------------------------------------------
 
 def make_xlsx(
@@ -1123,54 +1402,121 @@ def make_xlsx(
 ) -> bytes:
     output = BytesIO()
 
-    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+    with pd.ExcelWriter(
+        output,
+        engine="openpyxl",
+    ) as writer:
         pd.DataFrame(
-            [{"Field": key, "Value": str(value)} for key, value in inputs.items()]
-        ).to_excel(writer, sheet_name="Raw Inputs", index=False)
+            [
+                {
+                    "Field": key,
+                    "Value": str(value),
+                }
+                for key, value in inputs.items()
+            ]
+        ).to_excel(
+            writer,
+            sheet_name="Raw Inputs",
+            index=False,
+        )
 
         in_vitro = metrics.get("in_vitro", {})
+
         pd.DataFrame(
             in_vitro.get("dose_response", [])
-            or [{"Status": "No in-vitro data supplied"}]
-        ).to_excel(writer, sheet_name="In Vitro", index=False)
+            or [{"Status": "No in-vitro data"}]
+        ).to_excel(
+            writer,
+            sheet_name="In Vitro",
+            index=False,
+        )
 
         in_vivo = metrics.get("in_vivo", {})
         pd.DataFrame(
-            [{"Metric": key, "Value": json.dumps(value, default=str)}
-             for key, value in in_vivo.items()]
-            or [{"Metric": "Status", "Value": "No in-vivo data supplied"}]
-        ).to_excel(writer, sheet_name="In Vivo PKPD", index=False)
+            [
+                {
+                    "Metric": key,
+                    "Value": json.dumps(
+                        value,
+                        ensure_ascii=False,
+                        default=str,
+                    ),
+                }
+                for key, value in in_vivo.items()
+            ]
+            or [{"Metric": "Status", "Value": "No in-vivo data"}]
+        ).to_excel(
+            writer,
+            sheet_name="In Vivo PKPD",
+            index=False,
+        )
 
         docking = metrics.get("docking", {})
         pd.DataFrame(
             docking.get("candidates", [])
-            or [{"Status": "No docking data supplied"}]
-        ).to_excel(writer, sheet_name="Docking", index=False)
+            or [{"Status": "No docking data"}]
+        ).to_excel(
+            writer,
+            sheet_name="Docking",
+            index=False,
+        )
 
         alerts = in_vivo.get("safety_alerts", [])
-        pd.DataFrame(
-            [{"Severity": "BLOCKING" if alert.startswith("BLOCKING:")
-              else "WARNING", "Safety Flag": alert}
-             for alert in alerts]
-            or [{"Severity": "INFO", "Safety Flag": "No safety flags generated"}]
-        ).to_excel(writer, sheet_name="Safety Flags", index=False)
 
         pd.DataFrame(
-            [{"Critique Section": critique}]
-        ).to_excel(writer, sheet_name="AI Critique", index=False)
+            [
+                {
+                    "Severity":
+                        "BLOCKING"
+                        if alert.startswith("BLOCKING:")
+                        else "WARNING",
+                    "Safety flag": alert,
+                }
+                for alert in alerts
+            ]
+            or [{
+                "Severity": "INFO",
+                "Safety flag": "No safety flag generated",
+            }]
+        ).to_excel(
+            writer,
+            sheet_name="Safety Flags",
+            index=False,
+        )
+
+        pd.DataFrame(
+            [{"AI Critique": critique}]
+        ).to_excel(
+            writer,
+            sheet_name="AI Critique",
+            index=False,
+        )
 
         workbook = writer.book
+
         for worksheet in workbook.worksheets:
             worksheet.freeze_panes = "A2"
             worksheet.auto_filter.ref = worksheet.dimensions
 
             for cell in worksheet[1]:
-                cell.font = Font(bold=True, color="FFFFFF")
-                cell.fill = PatternFill("solid", fgColor="183B5B")
-                cell.alignment = Alignment(wrap_text=True, vertical="top")
+                cell.font = Font(
+                    bold=True,
+                    color="FFFFFF",
+                )
+                cell.fill = PatternFill(
+                    "solid",
+                    fgColor="183B5B",
+                )
+                cell.alignment = Alignment(
+                    wrap_text=True,
+                    vertical="top",
+                )
 
             for column_cells in worksheet.columns:
-                column_letter = get_column_letter(column_cells[0].column)
+                column_letter = get_column_letter(
+                    column_cells[0].column
+                )
+
                 width = min(
                     max(
                         len(str(cell.value or ""))
@@ -1178,67 +1524,74 @@ def make_xlsx(
                     ) + 2,
                     60,
                 )
-                worksheet.column_dimensions[column_letter].width = max(12, width)
+
+                worksheet.column_dimensions[column_letter].width = max(
+                    12,
+                    width,
+                )
 
             for row in worksheet.iter_rows(min_row=2):
                 for cell in row:
-                    cell.alignment = Alignment(wrap_text=True, vertical="top")
+                    cell.alignment = Alignment(
+                        wrap_text=True,
+                        vertical="top",
+                    )
 
     return output.getvalue()
 
 
 # ---------------------------------------------------------------------------
-# UI
+# Streamlit UI
 # ---------------------------------------------------------------------------
 
 st.set_page_config(
     page_title=APP_TITLE,
     page_icon="🔬",
     layout="wide",
-    initial_sidebar_state="expanded",
 )
 
 initialize_database()
 
-if "theme" not in st.session_state:
-    st.session_state.theme = "light"
-
 st.markdown(
     """
     <style>
-        [data-testid="stMetric"] {
-            background: var(--secondary-background-color);
-            border: 1px solid rgba(127,127,127,0.18);
-            border-radius: 12px;
-            padding: 14px;
-        }
-        .stTabs [data-baseweb="tab-list"] {
-            gap: 8px;
-        }
-        .stTabs [data-baseweb="tab"] {
-            height: 44px;
-            padding: 0 18px;
-        }
+    [data-testid="stMetric"] {
+        background: var(--secondary-background-color);
+        border: 1px solid rgba(127,127,127,0.18);
+        border-radius: 12px;
+        padding: 14px;
+    }
     </style>
     """,
     unsafe_allow_html=True,
 )
 
-
-def sign_in_screen() -> None:
+if "user_id" not in st.session_state:
     st.title("🔬 " + APP_TITLE)
-    st.caption("Secure research analysis workspace")
+    st.caption("Secure oncology research analysis workspace")
 
-    login_tab, register_tab = st.tabs(["Sign in", "Create account"])
+    login_tab, registration_tab = st.tabs(
+        [
+            "Sign in",
+            "Create account",
+        ]
+    )
 
     with login_tab:
         with st.form("login"):
             username = st.text_input("Username")
-            password = st.text_input("Password", type="password")
-            submitted = st.form_submit_button("Sign in", type="primary")
+            password = st.text_input(
+                "Password",
+                type="password",
+            )
+            submitted = st.form_submit_button(
+                "Sign in",
+                type="primary",
+            )
 
         if submitted:
             user_id = authenticate_user(username, password)
+
             if user_id is None:
                 st.error("Invalid username or password.")
             else:
@@ -1246,25 +1599,40 @@ def sign_in_screen() -> None:
                 st.session_state.username = username.strip()
                 st.rerun()
 
-    with register_tab:
+    with registration_tab:
         with st.form("registration"):
-            username = st.text_input("Username")
-            password = st.text_input("Password", type="password")
-            confirm = st.text_input("Confirm password", type="password")
-            submitted = st.form_submit_button("Create account")
+            username = st.text_input(
+                "Username",
+                key="registration_username",
+            )
+            password = st.text_input(
+                "Password",
+                type="password",
+                key="registration_password",
+            )
+            confirmation = st.text_input(
+                "Confirm password",
+                type="password",
+            )
+            submitted = st.form_submit_button(
+                "Create account"
+            )
 
         if submitted:
-            if password != confirm:
+            if password != confirmation:
                 st.error("Passwords do not match.")
             else:
-                success, message = register_user(username, password)
-                (st.success if success else st.error)(message)
+                success, message = register_user(
+                    username,
+                    password,
+                )
 
+                if success:
+                    st.success(message)
+                else:
+                    st.error(message)
 
-if "user_id" not in st.session_state:
-    sign_in_screen()
     st.stop()
-
 
 user_id = int(st.session_state.user_id)
 username = str(st.session_state.username)
@@ -1272,8 +1640,7 @@ username = str(st.session_state.username)
 
 with st.sidebar:
     st.markdown("## 🔬 OncoResearch Hub")
-    st.caption("Research analysis platform")
-    st.write(f"**User:** {username}")
+    st.write(f"**Signed in:** {username}")
 
     page = st.radio(
         "Navigation",
@@ -1286,24 +1653,30 @@ with st.sidebar:
             "History & Audit",
             "Reports",
         ],
-        label_visibility="collapsed",
     )
 
     st.divider()
     st.markdown("### AI backend")
 
     ai_backend = st.radio(
-        "Backend",
-        ["Ollama - Local", "OpenAI - Cloud"],
+        "Provider",
+        [
+            "Ollama - Local",
+            "OpenAI - Cloud",
+        ],
     )
 
     if ai_backend == "Ollama - Local":
-        ollama_model = st.text_input("Ollama model", "llama3")
-        st.caption(
-            "Data is sent to the Ollama endpoint configured on the application server."
+        ai_model = st.text_input(
+            "Ollama model",
+            value="llama3",
         )
+        openai_key = ""
     else:
-        openai_model = st.text_input("OpenAI model", "gpt-4o-mini")
+        ai_model = st.text_input(
+            "OpenAI model",
+            value="gpt-4o-mini",
+        )
         openai_key = st.text_input(
             "OpenAI API key",
             value=os.getenv("OPENAI_API_KEY", ""),
@@ -1311,15 +1684,19 @@ with st.sidebar:
         )
 
     st.divider()
-    if st.button("Sign out", use_container_width=True):
-        for key in list(st.session_state.keys()):
-            del st.session_state[key]
+
+    if st.button(
+        "Sign out",
+        use_container_width=True,
+    ):
+        st.session_state.clear()
         st.rerun()
 
 
 st.warning(
-    "De-identify patient information. HED is not a validated safe dose, docking "
-    "is not experimental proof, and every result requires independent review."
+    "Do not enter identifiable patient data. HED is not a safe dose, "
+    "docking scores do not prove efficacy, and all results require "
+    "independent review."
 )
 
 
@@ -1329,64 +1706,101 @@ st.warning(
 
 if page == "Overview":
     st.title("Project Overview")
-    st.caption("Research execution, safety, analysis readiness, and audit status")
+    st.caption(
+        "Research modules, recent results, and workflow readiness"
+    )
 
     col1, col2, col3, col4 = st.columns(4)
-    col1.metric("Workspace", "Oncology")
-    col2.metric("Modules", "3")
-    col3.metric("AI Providers", "2")
-    col4.metric("Export Formats", "3")
+    col1.metric("Modules", "3")
+    col2.metric("AI Backends", "2")
+    col3.metric("Export Formats", "3")
+    col4.metric("Storage", "SQLite")
 
-    st.subheader("Recent activity")
+    st.subheader("Recent analyses")
+
     analyses = list_analyses(user_id)
+
     if analyses:
-        rows = [
-            {
-                "Version": analysis["version"],
-                "Title": analysis["title"],
-                "Created": analysis["created_at"],
-                "Provider": analysis["ai_provider"],
-                "Model": analysis["ai_model"],
-            }
-            for analysis in analyses[:8]
-        ]
-        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {
+                        "Version": analysis["version"],
+                        "Title": analysis["title"],
+                        "Created": analysis["created_at"],
+                        "Provider": analysis["ai_provider"],
+                        "Model": analysis["ai_model"],
+                    }
+                    for analysis in analyses[:10]
+                ]
+            ),
+            use_container_width=True,
+            hide_index=True,
+        )
     else:
-        st.info("No analyses have been saved.")
+        st.info("No saved analyses yet.")
 
     st.subheader("Workflow readiness")
-    readiness = [
-        ("In Vitro", "Dose-response and replicate inputs", "Ready"),
-        ("In Vivo / PK", "Study-specific limit and PK observations", "Manual check"),
-        ("Docking", "Scores and RMSD data", "Screening only"),
-        ("Peer review", "Critical review with missing-data checks", "Available"),
-    ]
+
     st.dataframe(
-        pd.DataFrame(readiness, columns=["Module", "Requirement", "Status"]),
+        pd.DataFrame(
+            [
+                [
+                    "In Vitro",
+                    "Dose range, viability, replicate structure",
+                    "Available",
+                ],
+                [
+                    "In Vivo / PK",
+                    "HED, optional study limit, PK observations",
+                    "Available",
+                ],
+                [
+                    "Docking",
+                    "Ligand/receptor, Delta G, RMSD",
+                    "Screening only",
+                ],
+                [
+                    "AI Review",
+                    "Four-section structured critique",
+                    "Available",
+                ],
+            ],
+            columns=[
+                "Module",
+                "Evidence Required",
+                "Status",
+            ],
+        ),
         use_container_width=True,
         hide_index=True,
     )
 
 
 # ---------------------------------------------------------------------------
-# In Vitro
+# In vitro module
 # ---------------------------------------------------------------------------
 
 elif page == "In Vitro":
     st.title("In Vitro Analysis")
-    st.caption("Dose-response, cytotoxicity, and exploratory IC50 estimation")
+    st.caption(
+        "Dose-response screening and exploratory IC50 interpolation"
+    )
 
-    with st.form("in_vitro_form"):
-        title = st.text_input("Analysis title", "In vitro dose-response")
+    with st.form("in_vitro"):
+        title = st.text_input(
+            "Analysis title",
+            value="In vitro dose-response",
+        )
         cell_model = st.text_input("Cell model")
-        drug_name = st.text_input("Drug or compound")
-        exposure = st.text_input("Exposure time and unit")
-        doses = st.text_input(
-            "Concentration values",
+        compound = st.text_input("Compound")
+        exposure = st.text_input("Exposure time")
+        concentration_text = st.text_input(
+            "Concentrations",
             placeholder="0.01, 0.1, 1, 10, 100",
         )
-        viability = st.text_input(
-            "Viability values (%)",
+        viability_text = st.text_input(
+            "Viability (%)",
             placeholder="98, 91, 72, 43, 12",
         )
         biological_replicates = st.number_input(
@@ -1396,25 +1810,30 @@ elif page == "In Vitro":
             step=1,
         )
         submitted = st.form_submit_button(
-            "Calculate dose-response",
+            "Calculate",
             type="primary",
         )
 
     if submitted:
         try:
-            metrics = calculate_in_vitro(doses, viability)
-            ic50 = metrics["ic50"]
+            result = calculate_in_vitro(
+                concentration_text,
+                viability_text,
+            )
 
             col1, col2, col3 = st.columns(3)
+
             col1.metric(
                 "Interpolated IC50",
-                "Not estimated"
-                if ic50["estimate"] is None
-                else f"{ic50['estimate']:.6g}",
+                (
+                    "Not estimated"
+                    if result["ic50"] is None
+                    else f"{result['ic50']:.6g}"
+                ),
             )
             col2.metric(
                 "Dose points",
-                str(len(metrics["dose_response"])),
+                str(len(result["dose_response"])),
             )
             col3.metric(
                 "Biological replicates",
@@ -1422,81 +1841,97 @@ elif page == "In Vitro":
             )
 
             st.plotly_chart(
-                plot_dose_response(metrics["dose_response"], ic50),
+                plot_dose_response(
+                    result["dose_response"],
+                    result["ic50"],
+                ),
                 use_container_width=True,
             )
 
-            st.info(ic50["status"])
-            if ic50.get("validity_issues"):
-                for issue in ic50["validity_issues"]:
-                    st.warning(issue)
+            st.info(result["status"])
+
+            for issue in result["validity_issues"]:
+                st.warning(issue)
 
             st.dataframe(
-                pd.DataFrame(metrics["dose_response"]),
+                pd.DataFrame(result["dose_response"]),
                 use_container_width=True,
                 hide_index=True,
             )
 
-            st.session_state["draft_metrics"] = {"in_vitro": metrics}
-            st.session_state["draft_inputs"] = {
+            st.session_state.draft_metrics = {
+                "in_vitro": result,
+            }
+
+            st.session_state.draft_inputs = {
                 "title": title,
                 "cell_model": cell_model,
-                "drug_name": drug_name,
+                "compound": compound,
                 "exposure": exposure,
-                "doses": doses,
-                "viability": viability,
+                "concentration_values": concentration_text,
+                "viability_values": viability_text,
                 "biological_replicates": biological_replicates,
             }
+
         except Exception as exc:
             st.error(str(exc))
 
 
 # ---------------------------------------------------------------------------
-# In Vivo / PK
+# In vivo / PK
 # ---------------------------------------------------------------------------
 
 elif page == "In Vivo / PK":
     st.title("In Vivo and PK/PD")
-    st.caption("HED scaling, PK half-life screening, and study-specific safety alerts")
+    st.caption(
+        "HED calculation and exploratory half-life estimation"
+    )
 
-    with st.form("in_vivo_form"):
-        title = st.text_input("Analysis title", "In vivo and PK/PD")
+    with st.form("in_vivo"):
+        title = st.text_input(
+            "Analysis title",
+            value="In vivo PK/PD",
+        )
         species = st.selectbox(
             "Animal species",
-            [species_name for species_name in KM_FACTORS if species_name != "Human"],
+            list(KM_FACTORS.keys()),
         )
-        dose = st.number_input(
-            "Animal dose",
+        animal_dose = st.number_input(
+            "Animal dose (mg/kg)",
             min_value=0.000001,
             value=1.0,
             format="%.6f",
         )
-        has_limit = st.checkbox("Use a protocol-specific dose limit")
-        limit = None
+
+        use_limit = st.checkbox(
+            "Compare against a study-specific limit"
+        )
+
+        study_limit = None
         limit_source = ""
 
-        if has_limit:
-            limit = st.number_input(
-                "Protocol-specific limit (mg/kg)",
+        if use_limit:
+            study_limit = st.number_input(
+                "Study limit (mg/kg)",
                 min_value=0.000001,
                 value=1.0,
                 format="%.6f",
             )
             limit_source = st.text_input(
-                "Limit source or institutional rationale",
+                "Limit source or institutional rationale"
             )
 
-        pk_times = st.text_input(
+        time_text = st.text_input(
             "PK times",
             placeholder="0, 1, 2, 4, 8",
         )
-        pk_concentrations = st.text_input(
+        concentration_text = st.text_input(
             "PK concentrations",
             placeholder="100, 72, 48, 25, 8",
         )
 
         submitted = st.form_submit_button(
-            "Calculate HED and PK",
+            "Calculate",
             type="primary",
         )
 
@@ -1504,46 +1939,50 @@ elif page == "In Vivo / PK":
         try:
             hed = calculate_hed(
                 species,
-                float(dose),
-                float(limit) if has_limit else None,
+                float(animal_dose),
+                float(study_limit) if use_limit else None,
                 limit_source,
             )
-            pk = calculate_half_life(pk_times, pk_concentrations)
 
-            metrics = {
-                "in_vivo": hed,
-                "pkpd": pk,
-            }
+            pk = calculate_half_life(
+                time_text,
+                concentration_text,
+            )
 
             col1, col2, col3 = st.columns(3)
-            col1.metric("Calculated HED", f"{hed['hed_mg_per_kg']:.6g} mg/kg")
-            col2.metric(
-                "Apparent half-life",
-                "Not estimated"
-                if pk["half_life"] is None
-                else f"{pk['half_life']:.6g}",
+
+            col1.metric(
+                "Calculated HED",
+                f"{hed['hed_mg_per_kg']:.6g} mg/kg",
             )
+
+            col2.metric(
+                "Half-life",
+                (
+                    "Not estimated"
+                    if pk["half_life"] is None
+                    else f"{pk['half_life']:.6g}"
+                ),
+            )
+
             col3.metric(
                 "Blocking alerts",
                 str(
                     sum(
-                        1
+                        alert.startswith("BLOCKING:")
                         for alert in hed["safety_alerts"]
-                        if alert.startswith("BLOCKING:")
                     )
                 ),
             )
 
-            st.plotly_chart(plot_hed(hed), use_container_width=True)
+            st.plotly_chart(
+                plot_hed(hed),
+                use_container_width=True,
+            )
 
-            if pk_times.strip() and pk_concentrations.strip():
-                times = parse_float_list(pk_times, "PK times")
-                concentrations = parse_float_list(
-                    pk_concentrations,
-                    "PK concentrations",
-                )
+            if pk.get("pk_points"):
                 st.plotly_chart(
-                    plot_pk(times, concentrations, pk),
+                    plot_pk(pk["pk_points"]),
                     use_container_width=True,
                 )
 
@@ -1556,131 +1995,128 @@ elif page == "In Vivo / PK":
             st.info(pk["status"])
             st.caption(hed["disclaimer"])
 
-            st.session_state["draft_metrics"] = metrics
-            st.session_state["draft_inputs"] = {
+            st.session_state.draft_metrics = {
+                "in_vivo": hed,
+                "pkpd": pk,
+            }
+
+            st.session_state.draft_inputs = {
                 "title": title,
                 "species": species,
-                "animal_dose_mg_per_kg": dose,
-                "protocol_limit_mg_per_kg":
-                    float(limit) if has_limit else None,
-                "protocol_limit_source": limit_source,
-                "pk_times": pk_times,
-                "pk_concentrations": pk_concentrations,
+                "animal_dose_mg_per_kg": animal_dose,
+                "study_limit_mg_per_kg":
+                    float(study_limit) if use_limit else None,
+                "study_limit_source": limit_source,
+                "pk_times": time_text,
+                "pk_concentrations": concentration_text,
             }
+
         except Exception as exc:
             st.error(str(exc))
 
 
 # ---------------------------------------------------------------------------
-# Docking
+# Docking module
 # ---------------------------------------------------------------------------
 
 elif page == "Molecular Docking":
     st.title("Molecular Docking")
-    st.caption("Candidate ranking, RMSD inspection, and docking-viewer preparation")
+    st.caption(
+        "Candidate ranking and theoretical Ki screening"
+    )
 
-    docking_tab, structure_tab = st.tabs(["Docking results", "3D structure viewer"])
-
-    with docking_tab:
-        with st.form("docking_form"):
-            title = st.text_input("Analysis title", "Molecular docking analysis")
-            docking_rows = st.text_area(
-                "One candidate per line",
-                placeholder=(
-                    "compound_A,EGFR,-8.2,1.4\n"
-                    "compound_B,EGFR,-5.7,2.8"
-                ),
-                height=150,
-            )
-            rmsd_threshold = st.number_input(
-                "RMSD warning threshold (Å)",
-                min_value=0.0,
-                value=2.0,
-                step=0.1,
-            )
-            temperature = st.number_input(
-                "Temperature for theoretical Ki (K)",
-                min_value=1.0,
-                value=298.15,
-                step=0.1,
-            )
-            submitted = st.form_submit_button(
-                "Rank docking candidates",
-                type="primary",
-            )
-
-        if submitted:
-            try:
-                metrics = calculate_docking(
-                    docking_rows,
-                    float(rmsd_threshold),
-                    float(temperature),
-                )
-                candidates = metrics["candidates"]
-
-                if not candidates:
-                    st.warning("No docking candidates were supplied.")
-                else:
-                    col1, col2, col3 = st.columns(3)
-                    col1.metric("Candidates", str(len(candidates)))
-                    col2.metric(
-                        "Weak interactions",
-                        str(
-                            sum(
-                                1
-                                for candidate in candidates
-                                if candidate["Weak interaction flag"]
-                            )
-                        ),
-                    )
-                    col3.metric(
-                        "RMSD warnings",
-                        str(
-                            sum(
-                                1
-                                for candidate in candidates
-                                if candidate["RMSD threshold flag"]
-                            )
-                        ),
-                    )
-
-                    st.plotly_chart(
-                        plot_docking(candidates),
-                        use_container_width=True,
-                    )
-                    st.dataframe(
-                        pd.DataFrame(candidates),
-                        use_container_width=True,
-                        hide_index=True,
-                    )
-                    st.caption(metrics["interpretation"])
-
-                    st.session_state["draft_metrics"] = {
-                        "docking": metrics
-                    }
-                    st.session_state["draft_inputs"] = {
-                        "title": title,
-                        "docking_rows": docking_rows,
-                        "rmsd_threshold_angstrom": rmsd_threshold,
-                        "temperature_kelvin": temperature,
-                    }
-            except Exception as exc:
-                st.error(str(exc))
-
-    with structure_tab:
-        st.subheader("Protein-Ligand 3D Viewer")
-        ligand_name = st.text_input("Ligand or pose identifier")
-        pdb_source = st.text_area(
-            "PDB text",
-            height=180,
-            placeholder="Paste PDB formatted text here...",
+    with st.form("docking"):
+        title = st.text_input(
+            "Analysis title",
+            value="Molecular docking analysis",
         )
-        if not pdb_source.strip():
-            st.caption(
-                "Example PDB data can be fetched separately and pasted here. "
-                "Do not use third-party data without confirming licensing and relevance."
+
+        docking_text = st.text_area(
+            "Ligand, receptor, Delta G, RMSD",
+            placeholder=(
+                "compound_A,EGFR,-8.2,1.4\n"
+                "compound_B,EGFR,-5.7,2.8"
+            ),
+            height=160,
+        )
+
+        rmsd_threshold = st.number_input(
+            "RMSD warning threshold (Å)",
+            min_value=0.0,
+            value=2.0,
+            step=0.1,
+        )
+
+        temperature = st.number_input(
+            "Temperature (K)",
+            min_value=1.0,
+            value=298.15,
+            step=0.1,
+        )
+
+        submitted = st.form_submit_button(
+            "Rank candidates",
+            type="primary",
+        )
+
+    if submitted:
+        try:
+            result = calculate_docking(
+                docking_text,
+                float(rmsd_threshold),
+                float(temperature),
             )
-        render_structure_viewer(pdb_source, ligand_name)
+
+            candidates = result["candidates"]
+
+            col1, col2, col3 = st.columns(3)
+            col1.metric("Candidates", str(len(candidates)))
+            col2.metric(
+                "Weak interaction flags",
+                str(
+                    sum(
+                        candidate["Weak interaction flag"]
+                        for candidate in candidates
+                    )
+                ),
+            )
+            col3.metric(
+                "RMSD warnings",
+                str(
+                    sum(
+                        candidate["RMSD threshold flag"]
+                        for candidate in candidates
+                    )
+                ),
+            )
+
+            if candidates:
+                st.plotly_chart(
+                    plot_docking(candidates),
+                    use_container_width=True,
+                )
+
+                st.dataframe(
+                    pd.DataFrame(candidates),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+
+            st.caption(result["interpretation"])
+
+            st.session_state.draft_metrics = {
+                "docking": result,
+            }
+
+            st.session_state.draft_inputs = {
+                "title": title,
+                "docking_candidates": docking_text,
+                "rmsd_threshold_angstrom": rmsd_threshold,
+                "temperature_kelvin": temperature,
+            }
+
+        except Exception as exc:
+            st.error(str(exc))
 
 
 # ---------------------------------------------------------------------------
@@ -1690,7 +2126,7 @@ elif page == "Molecular Docking":
 elif page == "AI Oncology Consultant":
     st.title("AI Oncology Consultant")
     st.caption(
-        "Challenging, structured scientific review — not clinical decision support"
+        "A strict peer-review assistant, not a clinical decision system"
     )
 
     if "chat_history" not in st.session_state:
@@ -1701,35 +2137,49 @@ elif page == "AI Oncology Consultant":
             st.markdown(message)
 
     question = st.chat_input(
-        "Ask a question or submit a protocol, calculation, or critique request"
+        "Submit a hypothesis, protocol, calculation, or question"
     )
 
     if question:
-        st.session_state.chat_history.append(("user", question))
-        with st.chat_message("user"):
-            st.markdown(question)
+        st.session_state.chat_history.append(
+            ("user", question)
+        )
 
         payload = {
             "question": question,
-            "draft_inputs": st.session_state.get("draft_inputs", {}),
-            "draft_metrics": st.session_state.get("draft_metrics", {}),
+            "draft_inputs":
+                st.session_state.get("draft_inputs", {}),
+            "draft_metrics":
+                st.session_state.get("draft_metrics", {}),
         }
 
         try:
-            with st.chat_message("assistant"):
-                with st.spinner("Conducting critical review..."):
-                    if ai_backend == "Ollama - Local":
-                        response = run_ollama(ollama_model, payload)
-                    else:
-                        if not openai_key.strip():
-                            raise ValueError("Enter an OpenAI API key.")
-                        response = run_openai(openai_model, openai_key, payload)
+            with st.spinner("Generating critical review..."):
+                if ai_backend == "Ollama - Local":
+                    critique = run_ollama(
+                        ai_model,
+                        payload,
+                    )
+                else:
+                    if not openai_key.strip():
+                        raise ValueError(
+                            "Enter an OpenAI API key."
+                        )
 
-                    validate_critique(response)
-                    st.markdown(response)
+                    critique = run_openai(
+                        ai_model,
+                        openai_key,
+                        payload,
+                    )
 
-            st.session_state.chat_history.append(("assistant", response))
-            st.session_state["last_critique"] = response
+                validate_critique(critique)
+
+            st.session_state.chat_history.append(
+                ("assistant", critique)
+            )
+            st.session_state.last_critique = critique
+            st.rerun()
+
         except Exception as exc:
             st.error(str(exc))
 
@@ -1740,66 +2190,82 @@ elif page == "AI Oncology Consultant":
 
 elif page == "History & Audit":
     st.title("History & Audit Log")
+
     analyses = list_analyses(user_id)
 
     if not analyses:
-        st.info("No saved analyses.")
+        st.info("No saved analyses yet.")
     else:
-        overview = pd.DataFrame(
-            [
-                {
-                    "Version": analysis["version"],
-                    "Title": analysis["title"],
-                    "Created": analysis["created_at"],
-                    "Provider": analysis["ai_provider"],
-                    "Model": analysis["ai_model"],
-                }
-                for analysis in analyses
-            ]
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {
+                        "Version": analysis["version"],
+                        "Title": analysis["title"],
+                        "Created": analysis["created_at"],
+                        "Provider": analysis["ai_provider"],
+                        "Model": analysis["ai_model"],
+                    }
+                    for analysis in analyses
+                ]
+            ),
+            use_container_width=True,
+            hide_index=True,
         )
-        st.dataframe(overview, use_container_width=True, hide_index=True)
 
-        labels = {
-            f"v{analysis['version']} — {analysis['title']} — "
-            f"{analysis['created_at']}": analysis
+        choices = {
+            f"v{analysis['version']} — {analysis['title']}":
+            analysis
             for analysis in analyses
         }
 
-        selected_label = st.selectbox("Inspect analysis", list(labels))
-        selected = labels[selected_label]
+        selected_label = st.selectbox(
+            "Inspect analysis",
+            list(choices),
+        )
 
-        inputs = json.loads(selected["inputs_json"])
-        metrics = json.loads(selected["metrics_json"])
+        selected = choices[selected_label]
 
-        st.subheader(f"Version {selected['version']}: {selected['title']}")
-        st.json({"inputs": inputs, "metrics": metrics})
+        st.subheader(
+            f"Version {selected['version']}: "
+            f"{selected['title']}"
+        )
+
+        st.json(
+            {
+                "inputs":
+                    json.loads(selected["inputs_json"]),
+                "metrics":
+                    json.loads(selected["metrics_json"]),
+            }
+        )
 
         if selected["critique"]:
-            st.subheader("Saved Critique")
+            st.subheader("Saved AI critique")
             st.markdown(selected["critique"])
 
-        st.subheader("Compare versions")
-        if len(analyses) >= 2:
-            compare_labels = st.multiselect(
-                "Select exactly two versions",
-                list(labels),
-                max_selections=2,
-            )
-            if len(compare_labels) == 2:
-                first = labels[compare_labels[0]]
-                second = labels[compare_labels[1]]
-                st.json(
+    st.subheader("Audit Events")
+
+    events = list_audit_events(user_id)
+
+    if events:
+        st.dataframe(
+            pd.DataFrame(
+                [
                     {
-                        "first": {
-                            "version": first["version"],
-                            "metrics": json.loads(first["metrics_json"]),
-                        },
-                        "second": {
-                            "version": second["version"],
-                            "metrics": json.loads(second["metrics_json"]),
-                        },
+                        "Analysis ID": event["analysis_id"],
+                        "Event": event["event_type"],
+                        "Details": event["details"],
+                        "Created": event["created_at"],
                     }
-                )
+                    for event in events
+                ]
+            ),
+            use_container_width=True,
+            hide_index=True,
+        )
+    else:
+        st.info("No audit events yet.")
 
 
 # ---------------------------------------------------------------------------
@@ -1808,62 +2274,84 @@ elif page == "History & Audit":
 
 elif page == "Reports":
     st.title("Publication-Ready Reports")
+
     st.caption(
-        "Compile module outputs, inputs, safety flags, and AI critique "
-        "for independent scientific review."
+        "Compile module results and the critical review into a reproducible "
+        "research report."
     )
 
-    with st.form("report_form"):
-        title = st.text_input("Report title", "OncoResearch Hub Report")
-        st.markdown("### Reported Module Data")
-        use_in_vitro = st.checkbox("Include In Vitro", value=True)
-        use_in_vivo = st.checkbox("Include In Vivo / PKPD", value=True)
-        use_docking = st.checkbox("Include Molecular Docking", value=True)
-        critique = st.text_area(
-            "AI critique",
-            value=st.session_state.get("last_critique", ""),
-            height=220,
+    report_title = st.text_input(
+        "Report title",
+        value="OncoResearch Hub Report",
+    )
+
+    critique = st.text_area(
+        "AI critique",
+        value=st.session_state.get("last_critique", ""),
+        height=260,
+    )
+
+    include_in_vitro = st.checkbox(
+        "Include In Vitro",
+        value=True,
+    )
+    include_in_vivo = st.checkbox(
+        "Include In Vivo / PKPD",
+        value=True,
+    )
+    include_docking = st.checkbox(
+        "Include Molecular Docking",
+        value=True,
+    )
+
+    draft_inputs = st.session_state.get(
+        "draft_inputs",
+        {},
+    )
+    draft_metrics = st.session_state.get(
+        "draft_metrics",
+        {},
+    )
+
+    selected_metrics: dict[str, Any] = {}
+
+    if include_in_vitro and "in_vitro" in draft_metrics:
+        selected_metrics["in_vitro"] = draft_metrics["in_vitro"]
+
+    if include_in_vivo:
+        if "in_vivo" in draft_metrics:
+            selected_metrics["in_vivo"] = draft_metrics["in_vivo"]
+
+        if "pkpd" in draft_metrics:
+            selected_metrics["pkpd"] = draft_metrics["pkpd"]
+
+    if include_docking and "docking" in draft_metrics:
+        selected_metrics["docking"] = draft_metrics["docking"]
+
+    if not critique.strip():
+        critique = (
+            "## 1. Critical Flaws & Safety Alerts\n"
+            "No AI critique was supplied. Independent review is required.\n\n"
+            "## 2. Cross-Module Consistency Check\n"
+            "Not assessed.\n\n"
+            "## 3. Required Protocol Corrections\n"
+            "Not assessed.\n\n"
+            "## 4. Next-Step Experimental Roadmap\n"
+            "Obtain independent scientific and statistical review."
         )
-        generate = st.form_submit_button(
-            "Prepare report exports",
-            type="primary",
-        )
 
-    if generate:
-        draft_inputs = st.session_state.get("draft_inputs", {})
-        draft_metrics = st.session_state.get("draft_metrics", {})
-
-        selected_metrics: dict[str, Any] = {}
-        if use_in_vitro and "in_vitro" in draft_metrics:
-            selected_metrics["in_vitro"] = draft_metrics["in_vitro"]
-        if use_in_vivo:
-            if "in_vivo" in draft_metrics:
-                selected_metrics["in_vivo"] = draft_metrics["in_vivo"]
-            if "pkpd" in draft_metrics:
-                selected_metrics["pkpd"] = draft_metrics["pkpd"]
-        if use_docking and "docking" in draft_metrics:
-            selected_metrics["docking"] = draft_metrics["docking"]
-
-        if not critique.strip():
-            critique = (
-                "## 1. Critical Flaws & Safety Alerts\n"
-                "No AI review is present. Independent review is required.\n\n"
-                "## 2. Cross-Module Consistency Check\n"
-                "Not assessed.\n\n"
-                "## 3. Required Protocol Corrections\n"
-                "Not assessed.\n\n"
-                "## 4. Next-Step Experimental Roadmap\n"
-                "Obtain independent scientific and statistical review."
-            )
-
+    if st.button(
+        "Generate reports",
+        type="primary",
+    ):
         docx_data = make_docx(
-            title,
+            report_title,
             draft_inputs,
             selected_metrics,
             critique,
         )
         pdf_data = make_pdf(
-            title,
+            report_title,
             draft_inputs,
             selected_metrics,
             critique,
@@ -1874,13 +2362,12 @@ elif page == "Reports":
             critique,
         )
 
-        st.success("Report artifacts prepared.")
-
         col1, col2, col3 = st.columns(3)
+
         with col1:
             st.download_button(
                 "Download DOCX",
-                docx_data,
+                data=docx_data,
                 file_name="oncoresearch_report.docx",
                 mime=(
                     "application/vnd.openxmlformats-officedocument."
@@ -1888,18 +2375,20 @@ elif page == "Reports":
                 ),
                 use_container_width=True,
             )
+
         with col2:
             st.download_button(
                 "Download PDF",
-                pdf_data,
+                data=pdf_data,
                 file_name="oncoresearch_report.pdf",
                 mime="application/pdf",
                 use_container_width=True,
             )
+
         with col3:
             st.download_button(
                 "Download Excel",
-                xlsx_data,
+                data=xlsx_data,
                 file_name="oncoresearch_report.xlsx",
                 mime=(
                     "application/vnd.openxmlformats-officedocument."

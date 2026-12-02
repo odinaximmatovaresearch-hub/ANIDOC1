@@ -1451,14 +1451,10 @@ with st.sidebar:
             "OpenAI model",
             value="gpt-4o-mini",
         )
-        api_key = st.text_input(
-            "OpenAI API key",
-            value=get_secret("OPENAI_API_KEY"),
-            type="password",
-        )
+        api_key = get_secret("OPENAI_API_KEY")
 
-        if not api_key.strip():
-            st.warning("Enter an API key to use AI review.")
+if not api_key:
+    st.warning("AI review admin tomonidan sozlanmagan.")
 
 
     st.divider()

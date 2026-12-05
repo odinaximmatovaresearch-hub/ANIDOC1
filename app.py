@@ -46,6 +46,17 @@ import streamlit.components.v1 as components  # noqa: E402
 from scipy import stats as sp_stats  # noqa: E402
 from scipy.optimize import curve_fit  # noqa: E402
 
+import sys  # noqa: E402
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from core.database import connect as core_connect, migrate as core_migrate  # noqa: E402
+from core.exceptions import OncoError  # noqa: E402
+from database.repositories.analyses import AnalysisRepository, AuditRepository, DatasetRepository  # noqa: E402
+from modules.dose_response.adapter import to_ui_result  # noqa: E402
+from modules.dose_response.model import fit_four_pl  # noqa: E402
+from services.analysis_service import (  # noqa: E402
+    STATISTICAL_TESTS, compare_with_stored, flatten_scalars, make_stat_dataset, rerun_statistical, run_statistical_test)
+
 # python-docx
 from docx import Document  # noqa: E402
 from docx.enum.table import WD_TABLE_ALIGNMENT  # noqa: E402
@@ -224,7 +235,7 @@ def worst_level(levels: list[str]) -> str:
 
 
 def level_label(level: str) -> str:
-    return {"RED": "CRITICAL", "AMBER": "CAUTION", "GREEN": "WITHIN LIMITS"}.get(level, level)
+    return {"RED": "CRITICAL", "AMBER": "CAUTION", "GREEN": "NO FLAG RAISED"}.get(level, level)
 
 
 # ---------------------------------------------------------------------------
@@ -431,16 +442,8 @@ def db():
 
 
 def init_db() -> None:
-    conn = sqlite3.connect(DB_PATH, timeout=30)
-    try:
-        try:
-            conn.execute("PRAGMA journal_mode = WAL")
-        except sqlite3.DatabaseError:
-            pass
-        conn.executescript(SCHEMA)
-        conn.commit()
-    finally:
-        conn.close()
+    """Apply versioned migrations. For an existing database a verified backup is taken first (see core/database.py)."""
+    core_migrate(DB_PATH, os.environ.get("ONCO_BACKUP_DIR", "backups"))
 
 
 def _all(conn, sql: str, params: tuple = ()) -> list[dict]:
@@ -1060,10 +1063,13 @@ _RT = 0.001987204 * 298.15  # kcal/mol at 298.15 K
 def evaluate_docking(rows: list[dict], reference_dg: float | None = None, redock_rmsd: float | None = None,
                      target: str = "") -> dict:
     clean = []
+    skipped = 0
     for r in rows:
         name = clean_text(r.get("ligand")).strip()
         dg = r.get("dg")
         if not name or dg is None or (isinstance(dg, float) and math.isnan(dg)):
+            if name or (dg is not None and not (isinstance(dg, float) and math.isnan(dg))):
+                skipped += 1
             continue
         ha = r.get("heavy_atoms")
         ha = None if ha is None or (isinstance(ha, float) and math.isnan(ha)) or ha <= 0 else float(ha)
@@ -1111,6 +1117,8 @@ def evaluate_docking(rows: list[dict], reference_dg: float | None = None, redock
     elif redock_rmsd > 2.0:
         flags.append(_flag("RED", f"Re-docking RMSD {redock_rmsd:.2f} Å > 2.0 Å: the docking protocol failed "
                                   "validation; scores are not trustworthy."))
+    if skipped:
+        flags.append(_flag("AMBER", f"{skipped} row(s) were not evaluated because the ligand name or ΔG was missing; they are excluded from ranking."))
     flags.append(_flag("AMBER", "Docking scores are rank-ordering heuristics, not measured affinities; confirm with MD "
                                 "(MM/GBSA), orthogonal docking and biophysical assays (SPR/ITC/TSA)."))
     level = worst_level([f["level"] for f in flags if "heuristics" not in f["msg"]] + [t["level"] for t in table[:1]])
@@ -1186,9 +1194,27 @@ def stats_summary(stats: dict) -> dict:
     return out
 
 
+def test_family(name: str | None) -> str:
+    """Map the selected test name to an explicit family. Never infer a test from a substring (audit S-01)."""
+    n = (name or "").strip().lower()
+    if n.startswith("student"):
+        return "student_t"
+    if n.startswith("welch"):
+        return "welch_t"
+    if n.startswith(("one-way anova", "two-way anova")):
+        return "anova"
+    if n.startswith("mann"):
+        return "nonparametric"
+    if n.startswith("log-rank"):
+        return "survival"
+    return "other"
+
+
 def calc_one_liner(kind: str, res: dict) -> str:
     try:
         if kind == "in_vitro":
+            if res.get("status") in ("not_identifiable", "failed"):
+                return f"{res.get('kind', 'IC50')} NOT IDENTIFIABLE — " + "; ".join(f["msg"] for f in res.get("flags", [])[:2])
             ci = res.get("ic50_ci")
             ci_s = f" (95% CI {fnum(ci[0])}–{fnum(ci[1])})" if ci else ""
             return (f"{res.get('kind', 'IC50')} = {fnum(res.get('ic50'))} {res.get('unit', '')}{ci_s}; "
@@ -1380,7 +1406,7 @@ def rule_based_review(exp: dict, calcs: list[dict]) -> dict:
                                   "Re-examine controls, outlier handling and SD estimate; replicate independently."))
             pr = stats.get("p_reported")
             pre = derived.get("p_recomputed")
-            if pr and pre and str(stats.get("test", "")).lower().find("t") >= 0 and pr > 0 and pre > 0:
+            if pr and pre and test_family(stats.get("test")) in ("student_t", "welch_t") and pr > 0 and pre > 0:
                 if abs(math.log10(pr) - math.log10(pre)) > 1.0:
                     F.append(_finding("MAJOR", "Statistics",
                                       f"Reported p = {pr:g} is inconsistent with the summary statistics (recomputed p ≈ {pre:.2g}).",
@@ -1407,11 +1433,11 @@ def rule_based_review(exp: dict, calcs: list[dict]) -> dict:
             F.append(_finding("MAJOR", "Statistics", "One-sided test specified.",
                               "One-sided tests are only legitimate if the direction was pre-specified and the opposite result would be ignored.",
                               "Use a two-sided test unless justified in a registered protocol."))
-        if int(stats.get("n_groups") or 2) >= 3 and "t" in str(stats.get("test", "")).lower() and "anova" not in str(stats.get("test", "")).lower():
+        if int(stats.get("n_groups") or 2) >= 3 and test_family(stats.get("test")) in ("student_t", "welch_t"):
             F.append(_finding("MAJOR", "Statistics", "Multiple t-tests used for ≥ 3 groups.",
                               "Pairwise t-tests inflate type-I error and ignore the omnibus structure.",
                               "Use one-way/two-way ANOVA (or Kruskal–Wallis) with an appropriate post-hoc test."))
-        if n and n < 6 and ("t" in str(stats.get("test", "")).lower() or "anova" in str(stats.get("test", "")).lower()):
+        if n and n < 6 and test_family(stats.get("test")) in ("student_t", "welch_t", "anova"):
             F.append(_finding("MINOR", "Statistics", "Parametric assumptions cannot be verified at this n.",
                               "Normality and variance homogeneity are untestable with such small groups.",
                               "Report effect sizes with CIs; consider permutation/non-parametric tests as sensitivity analyses."))
@@ -1632,6 +1658,7 @@ def local_copilot_reply(question: str, case: dict, exps: list[dict], calcs: list
         if r.get("mrsd_mg_kg"):
             b.append(f"- MRSD (NOAEL-based, SF {r['safety_factor']:g}): {r['mrsd_mg_kg']:.3g} mg/kg (≈{r['mrsd_total_mg']:.0f} mg). "
                      "For oncology, ICH S9 also allows 1/10 STD10 (rodent) or 1/6 HNSTD (non-rodent) as the starting dose.")
+        b.append("_Educational conversion arithmetic only — not a dosing recommendation; it cannot establish safety._")
         return b
 
     def stats_block():
@@ -1650,6 +1677,8 @@ def local_copilot_reply(question: str, case: dict, exps: list[dict], calcs: list
         r = k.get("in_vitro", {}).get("results")
         if not r:
             return ["**Dose-response:** nothing stored yet. Enter ≥ 6 concentrations in triplicate and I'll fit the 4PL curve."]
+        if r.get("status") in ("not_identifiable", "failed"):
+            return [f"**{r['kind']}: NOT IDENTIFIABLE** — no estimate can be reported. Reasons: " + "; ".join(f["msg"] for f in r.get("flags", [])[:3])]
         ci = r.get("ic50_ci")
         b = [f"**{r['kind']}:** {fnum(r['ic50'])} {r['unit']}" + (f" (95 % CI {fnum(ci[0])}–{fnum(ci[1])})" if ci else "") +
              f"; Hill {fnum(r.get('hill'), 3)}; R² {fnum(r.get('r2'), 3)}; max effect {fnum(r['trend']['max_effect_pct'], 3)} %."]
@@ -1767,7 +1796,9 @@ def invitro_rows(r: dict) -> list[list[str]]:
         ["Concentrations / min. replicates", f"{r.get('n_conc')} / {r.get('min_replicates')}"],
         ["Method", r.get("method", "")],
         ["Quality status", level_label(r.get("level", "GREEN"))],
-    ]
+    ] + ([["Analysis status", r.get("status", "")], ["Analysis ID", r.get("analysis_id", "")],
+          ["Algorithm / software version", f"{r['scientific']['algorithm_version']} / {r['scientific']['software_version']}"],
+          ["Input checksum (SHA-256)", r["scientific"]["input_checksum"]]] if r.get("scientific") else [])
 
 
 def hed_rows(r: dict) -> list[list[str]]:
@@ -1848,7 +1879,7 @@ def build_report_data(user: dict, case: dict, exps: list[dict], calcs: list[dict
             rv = it["reviews"][0]
             bits.append(f"peer-review score {rv.get('score')}/100 ({rv.get('verdict')})")
             key_rows.append([e["title"], "Peer-review score", f"{rv.get('score')}/100",
-                             "CRITICAL" if (rv.get("score") or 0) < 65 else "CAUTION" if (rv.get("score") or 0) < 85 else "WITHIN LIMITS"])
+                             "CRITICAL" if (rv.get("score") or 0) < 65 else "CAUTION" if (rv.get("score") or 0) < 85 else "NO FLAG RAISED"])
             for f in rv["review"].get("findings", [])[:3]:
                 if f["severity"] in ("CRITICAL", "MAJOR"):
                     actions.append(f"{e['title']}: {f['recommendation']}")
@@ -1907,6 +1938,7 @@ def report_blocks(rep: dict) -> list[tuple]:
             r = k["in_vivo"]["results"]
             B.append(("h2", "In vivo: Human Equivalent Dose (BSA / Km scaling)"))
             B.append(("table", ["Parameter", "Value"], hed_rows(r), [3.8, 4.2]))
+            B.append(("alert", "AMBER", HED_NOTICE))
             for f in r.get("flags", []):
                 B.append(("alert", f["level"], f["msg"]))
         if "docking" in k:
@@ -2073,8 +2105,8 @@ def build_docx(rep: dict) -> bytes:
                     _cell_text(cells[i], str(val), bold=(len(head) == 2 and i == 0))
                     if ri % 2 == 1:
                         _shade(cells[i], "F1F5F9")
-                    if str(val) in _SEV_FILL and i <= 1 or str(val) in ("CRITICAL", "CAUTION", "WITHIN LIMITS"):
-                        _shade(cells[i], {"CAUTION": "FDE68A", "WITHIN LIMITS": "A7F3D0"}.get(str(val), _SEV_FILL.get(str(val), "F1F5F9")))
+                    if str(val) in _SEV_FILL and i <= 1 or str(val) in ("CRITICAL", "CAUTION", "NO FLAG RAISED"):
+                        _shade(cells[i], {"CAUTION": "FDE68A", "NO FLAG RAISED": "A7F3D0"}.get(str(val), _SEV_FILL.get(str(val), "F1F5F9")))
             for row in tbl.rows:
                 for i, w in enumerate(widths):
                     row.cells[i].width = w
@@ -2783,8 +2815,7 @@ def dose_chart(res: dict):
     ylo = min(0.0, float(pts["lo"].min())) - 5
     yhi = max(110.0, float(pts["hi"].max())) + 5
     yenc = alt.Y("y:Q", scale=alt.Scale(domain=[ylo, yhi]), title="Response (% of control)")
-    layers = [
-        alt.Chart(cur).mark_line(color="#0d9488", strokeWidth=3).encode(x=xenc, y=yenc),
+    layers = ([alt.Chart(cur).mark_line(color="#0d9488", strokeWidth=3).encode(x=xenc, y=yenc)] if len(cur) else []) + [
         alt.Chart(pts).mark_rule(color="#5b6f82").encode(x=xenc, y=alt.Y("lo:Q", scale=alt.Scale(domain=[ylo, yhi])), y2="hi:Q"),
         alt.Chart(pts).mark_circle(size=80, color="#0b2236").encode(
             x=xenc, y=alt.Y("mean:Q", scale=alt.Scale(domain=[ylo, yhi])),
@@ -2822,22 +2853,60 @@ def parse_iv_table(df: pd.DataFrame, od_mode: bool, blank_od: float) -> tuple[li
     return [c for c, _ in rows], [v for _, v in rows]
 
 
+def render_provenance(sr: dict, key: str) -> None:
+    """Method, quality checks, limitations, references and reproducibility metadata of a ScientificResult dict."""
+    if sr.get("quality_checks"):
+        st.markdown("**Quality checks**")
+        st.dataframe(pd.DataFrame(sr["quality_checks"]).rename(columns={"name": "Check", "status": "Status", "detail": "Detail"}), hide_index=True)
+    with st.expander("Method, assumptions, limitations & references"):
+        st.markdown(f"**Method:** {sr['method']}  \n**Algorithm version:** {sr['algorithm_version']}")
+        st.markdown("**Limitations**\n" + "\n".join(f"- {x}" for x in sr.get("limitations", [])))
+        st.markdown("**References** (method provenance; not live-verified)\n" + "\n".join(f"- {x}" for x in sr.get("references", [])))
+    with st.expander("Provenance (reproducibility)"):
+        st.json({k: sr.get(k) for k in ("analysis_id", "module", "method", "status", "algorithm_version", "software_version",
+                                         "input_checksum", "timestamp_utc", "environment", "parameters", "input_summary")})
+        st.download_button("⬇️ Download analysis (JSON)", json.dumps(sr, ensure_ascii=False, indent=2), f"analysis_{sr['analysis_id']}.json",
+                           "application/json", key=f"dl_sci_{key}_{sr['analysis_id']}")
+
+
 def show_invitro_result(res: dict) -> None:
+    ident = res.get("status") not in ("not_identifiable", "failed")
+    if not ident:
+        st.markdown(alert_box(f"{res['kind']} is NOT IDENTIFIABLE from these data — no estimate is reported. Do not use any number derived from this fit. "
+                              "Reasons are listed below.", "RED"), unsafe_allow_html=True)
     ci = res.get("ic50_ci")
+    sci = (res.get("scientific") or {}).get("result", {})
     cols = st.columns(4)
-    cols[0].markdown(metric_card(f"{res['kind']} ({res['unit']})", fnum(res.get("ic50"), 4),
-                                 f"95 % CI {fnum(ci[0], 3)}–{fnum(ci[1], 3)}" if ci else "CI unavailable", res["level"]), unsafe_allow_html=True)
-    cols[1].markdown(metric_card("Hill slope", fnum(res.get("hill"), 3), f"R² {fnum(res.get('r2'), 3)} · RMSE {fnum(res.get('rmse'), 3)}"),
+    cols[0].markdown(metric_card(f"Relative {res['kind']} ({res['unit']})", fnum(res.get("ic50"), 4) if res.get("ic50") is not None else "not identifiable",
+                                 f"95 % CI {fnum(ci[0], 3)}–{fnum(ci[1], 3)} (approx.)" if ci else "no CI reported", res["level"]), unsafe_allow_html=True)
+    cols[1].markdown(metric_card("Hill slope", fnum(res.get("hill"), 3) if res.get("hill") is not None else "—",
+                                 f"R² {fnum(res.get('r2'), 3)} · RMSE {fnum(res.get('rmse'), 3)}" + (" · negative = inhibition" if res.get("status") else "")),
                      unsafe_allow_html=True)
-    cols[2].markdown(metric_card("Absolute IC50", fnum(res.get("ic50_abs"), 4), "50 % response level"), unsafe_allow_html=True)
+    lvl = sci.get("absolute_level")
+    cols[2].markdown(metric_card(f"Absolute {res['kind']}", fnum(res.get("ic50_abs"), 4) if res.get("ic50_abs") is not None else "—",
+                                 f"curve reaches {lvl} on response scale" if lvl is not None else "response level"), unsafe_allow_html=True)
     cols[3].markdown(metric_card("Max effect", f"{fnum(res['trend']['max_effect_pct'], 3)} %",
-                                 f"{res['trend']['direction']} trend · {fnum(res['trend'].get('slope_per_log10'), 3)} %/log"),
-                     unsafe_allow_html=True)
-    render_flags(res.get("flags", []), "Fit passes all automated quality checks.")
+                                 f"{res['trend']['direction']} trend · {fnum(res['trend'].get('slope_per_log10'), 3)} %/log"), unsafe_allow_html=True)
+    render_flags(res.get("flags", []), "No data-quality or fit warnings were raised (this is not a guarantee of reliability).")
     st.altair_chart(dose_chart(res))
     tbl = pd.DataFrame(res["points"])[["conc", "mean", "sd", "n"]]
     tbl.columns = [f"Conc ({res['unit']})", "Mean response (%)", "SD", "n"]
     st.dataframe(tbl.round(3), hide_index=True)
+    if res.get("scientific"):
+        render_provenance(res["scientific"], "iv")
+    else:
+        st.caption("Stored with the legacy (v1.0) fitting engine: no provenance or identifiability assessment available. Re-run to analyse with the current engine.")
+
+
+def persist_analysis(uid: int, cid: int, sr, dataset_name: str, dataset_content: dict) -> None:
+    """Store dataset (deduplicated, versioned), analysis and an audit entry. A failure is shown, never swallowed."""
+    try:
+        with core_connect(DB_PATH) as conn:
+            ds_id, _ = DatasetRepository(conn).add(uid, cid, dataset_name, dataset_content)
+            AnalysisRepository(conn).save(uid, cid, sr, ds_id)
+            AuditRepository(conn).log(uid, "analysis_saved", "analysis", sr.analysis_id, f"{sr.module} | {sr.method} | {sr.status}")
+    except Exception as exc:  # noqa: BLE001
+        st.warning(f"The analysis was computed but could not be archived in the reproducibility log: {type(exc).__name__}: {exc}")
 
 
 def ui_invitro(uid: int, cid: int, exp: dict | None) -> None:
@@ -2850,12 +2919,14 @@ def ui_invitro(uid: int, cid: int, exp: dict | None) -> None:
         kind = c2.radio("Parameter", ["IC50", "EC50"], horizontal=True, key=f"iv_kind_{eid}")
         unit = c3.selectbox("Unit", ["µM", "nM", "mM", "µg/mL", "ng/mL"], key=f"iv_unit_{eid}")
         mode = c4.radio("Data type", ["Viability (%)", "Raw absorbance"], key=f"iv_mode_{eid}")
-        d1, d2 = st.columns(2)
-        constrain = d1.checkbox("Constrain bottom = 0 % and top = 100 % (normalised data)", key=f"iv_con_{eid}")
-        blank = d2.number_input("Blank OD (raw absorbance mode)", value=0.0, format="%.4f", key=f"iv_blank_{eid}",
-                                disabled=(mode == "Viability (%)"))
-        st.caption("Enter replicate responses per concentration (add rows as needed). Concentration 0 = vehicle control. "
-                   "⚠️ Example data shown — replace with your measurements.")
+        d1, d2, d3 = st.columns(3)
+        constrain = d1.checkbox("Fix bottom = 0 and top = 100 (only if data are normalised)", key=f"iv_con_{eid}")
+        fix_h = d2.checkbox("Fix Hill slope", key=f"iv_fixh_{eid}", help="Common practice when the data cannot constrain it; the value is then an assumption, not an estimate.")
+        h_val = d2.number_input("Hill slope value (negative for IC50)", value=-1.0 if kind == "IC50" else 1.0, key=f"iv_hval_{eid}", disabled=not fix_h)
+        abs_level = d3.number_input("Absolute-IC50 response level", value=50.0, key=f"iv_abs_{eid}", help="Response (on your scale) at which the absolute IC50/EC50 is read off the fitted curve.")
+        blank = st.number_input("Blank OD (raw absorbance mode)", value=0.0, format="%.4f", key=f"iv_blank_{eid}", disabled=(mode == "Viability (%)"))
+        st.caption("Enter replicate responses per concentration. Concentration 0 = vehicle control (shown, not fitted). Blank replicate cells mean 'no replicate'. "
+                   "Data are never normalised or altered by the software. ⚠️ Example numbers are shown — replace them with your own measurements.")
         df = st.data_editor(default_iv_df(), num_rows="dynamic", hide_index=True, key=f"iv_editor_{eid}",
                             column_config={"Concentration": st.column_config.NumberColumn(f"Conc ({unit})", min_value=0.0, format="%.5g"),
                                            **{f"Rep {i}": st.column_config.NumberColumn(f"Rep {i}", format="%.4g") for i in range(1, 5)}})
@@ -2863,13 +2934,16 @@ def ui_invitro(uid: int, cid: int, exp: dict | None) -> None:
     if run:
         try:
             conc, reps = parse_iv_table(df, mode == "Raw absorbance", float(blank))
-            res = fit_dose_response(conc, reps, kind, unit, constrain)
-            save_calculation(uid, eid, "in_vitro", label,
-                             {"unit": unit, "mode": mode, "constrain": constrain, "blank_od": blank,
-                              "data": df.replace({np.nan: None}).to_dict("records")}, res)
-            flash(f"{kind} analysis saved to the experiment.")
+            sr = fit_four_pl(conc, reps, unit=unit, response_scale="% of control", response_type="inhibition" if kind == "IC50" else "stimulation",
+                             absolute_level=float(abs_level), fix_bottom=0.0 if constrain else None, fix_top=100.0 if constrain else None,
+                             fix_hill=float(h_val) if fix_h else None)
+            res = to_ui_result(sr, conc, reps)
+            save_calculation(uid, eid, "in_vitro", label, {"unit": unit, "mode": mode, "constrain": constrain, "fix_hill": float(h_val) if fix_h else None,
+                                                           "blank_od": blank, "data": df.replace({np.nan: None}).to_dict("records")}, res)
+            persist_analysis(uid, cid, sr, f"exp{eid}:in_vitro:{label}", {"conc": conc, "responses": reps, "unit": unit, "mode": mode})
+            flash(f"{kind} analysis stored — status: {sr.status.replace('_', ' ')}.", "success" if sr.status.startswith("ok") else "warning")
             st.rerun()
-        except ValueError as exc:
+        except (ValueError, OncoError) as exc:
             st.error(str(exc))
     hist = list_calculations(uid, cid, eid, "in_vitro")
     if hist:
@@ -2883,7 +2957,13 @@ def ui_invitro(uid: int, cid: int, exp: dict | None) -> None:
 
 
 # ---- in vivo -----------------------------------------------------------------
+HED_NOTICE = ("Research-support arithmetic only. Body-surface-area (Km) conversion is a published mathematical scaling method; it does not replace "
+              "pharmacokinetic, pharmacodynamic, toxicological or clinical assessment, is not a dosing instruction, and cannot establish safety. "
+              "Reference ceilings used by the guardrails are approximate, uncited and UNVERIFIED: confirm against current primary sources.")
+
+
 def show_hed_result(r: dict) -> None:
+    st.markdown(alert_box(HED_NOTICE, "AMBER"), unsafe_allow_html=True)
     if r["level"] == "RED":
         st.markdown(alert_box("TOXICOLOGICAL SAFETY GUARDRAIL TRIGGERED — the proposed dose exceeds safe thresholds. "
                               "Do not proceed without a dose reduction and safety review.", "RED"), unsafe_allow_html=True)
@@ -2896,7 +2976,7 @@ def show_hed_result(r: dict) -> None:
                                  f"NOAEL ÷ SF {fnum(r['safety_factor'])}" if r.get("mrsd_mg_kg") else "needs NOAEL"), unsafe_allow_html=True)
     if r.get("ref_max_mg_m2"):
         st.progress(min(r["ref_ratio"], 1.0), text=f"HED = {r['ref_ratio'] * 100:.0f} % of typical max labeled {r['drug']} dose ({r['ref_max_mg_m2']:g} mg/m²)")
-    render_flags(r["flags"], "Dose is within all toxicological guardrails.")
+    render_flags(r["flags"], "No automated guardrail was triggered. This does NOT establish that the dose is safe.")
 
 
 def ui_invivo(uid: int, cid: int, exp: dict | None) -> None:
@@ -3379,6 +3459,113 @@ def render_reports(user: dict, case: dict) -> None:
 
 
 # ---------------------------------------------------------------------------
+# STATISTICAL ANALYSIS (backed by modules/statistics; every test is a separate, independently tested implementation)
+# ---------------------------------------------------------------------------
+def _fmt(v: Any) -> str:
+    if isinstance(v, float):
+        return fnum(v, 6)
+    if isinstance(v, list):
+        return ", ".join(fnum(x, 5) if isinstance(x, float) else str(x) for x in v)
+    return "—" if v is None else str(v)
+
+
+def render_scientific_result(sr: dict, key: str) -> None:
+    status = sr["status"]
+    lvl = {"ok": "GREEN", "ok_with_warnings": "AMBER"}.get(status, "RED")
+    st.markdown(f"#### {esc(sr['method'])} &nbsp; {badge(status.replace('_', ' ').upper(), lvl)}", unsafe_allow_html=True)
+    rows = flatten_scalars(sr["result"])
+    if rows:
+        st.dataframe(pd.DataFrame([(k, _fmt(v)) for k, v in rows], columns=["Quantity", "Value"]), hide_index=True)
+    for k, v in sr["result"].items():
+        if k == "comparisons" and v:
+            st.markdown("**Comparisons**")
+            st.dataframe(pd.DataFrame(v), hide_index=True)
+        if k == "adjusted":
+            st.dataframe(pd.DataFrame({"raw p": sr["result"]["raw"], "adjusted p": v}), hide_index=True)
+    if sr.get("uncertainty"):
+        urows = flatten_scalars(sr["uncertainty"])
+        if urows:
+            st.markdown("**Uncertainty**")
+            st.dataframe(pd.DataFrame([(k, _fmt(v)) for k, v in urows], columns=["Quantity", "Value"]), hide_index=True)
+    for w in sr.get("warnings", []):
+        st.markdown(alert_box(w, "AMBER"), unsafe_allow_html=True)
+    render_provenance(sr, key)
+
+
+def render_statistics(user: dict, case: dict) -> None:
+    uid, cid = user["id"], case["id"]
+    st.markdown("Each test below is a **separate implementation** reporting its exact name, degrees of freedom, effect size and confidence interval where defined. "
+                "Paste your own data (one value per entry; separators: space, comma, semicolon or newline; `NA` = missing). **No example data are pre-filled.**")
+    key = st.selectbox("Method", list(STATISTICAL_TESTS.keys()), format_func=lambda k: STATISTICAL_TESTS[k][0], key=f"st_key_{cid}")
+    kind = STATISTICAL_TESTS[key][1]
+    if kind in ("multi", "multi_control"):
+        k = int(st.slider("Number of groups", 2, 6, 3, key=f"st_k_{cid}"))
+        names = [f"Group {chr(65 + i)}" for i in range(k)]
+        if kind == "multi_control":
+            names[0] = "Control"
+    elif kind == "xy":
+        names = ["x", "y"]
+    elif kind == "paired":
+        names = ["Condition 1 (x)", "Condition 2 (y)"]
+    elif kind == "two":
+        names = ["Group A (x)", "Group B (y)"]
+    elif kind == "pvalues":
+        names = ["p-values"]
+    else:
+        names = ["Data"]
+    cols = st.columns(min(len(names), 3))
+    texts = {n: cols[i % len(cols)].text_area(n, height=110, key=f"st_{cid}_{key}_{i}", placeholder="e.g. 4.8 5.1 4.9 5.3") for i, n in enumerate(names)}
+    o1, o2, o3, o4 = st.columns(4)
+    alt_ok = key in ("student_t", "welch_t", "mann_whitney", "paired_t", "wilcoxon", "dunnett")
+    alternative = o1.selectbox("Alternative hypothesis", ["two-sided", "less", "greater"], key=f"st_alt_{cid}", disabled=not alt_ok,
+                               help="Use one-sided only if the direction was fixed BEFORE seeing the data.")
+    confidence = o2.slider("Confidence level", 0.80, 0.99, 0.95, 0.01, key=f"st_conf_{cid}")
+    adjust = o3.selectbox("Adjustment", ["holm", "bonferroni", "benjamini-hochberg"], key=f"st_adj_{cid}", disabled=(key != "adjust_p"))
+    drop = o4.checkbox("Drop missing values (reported)", key=f"st_drop_{cid}", help="If off, any missing value is an error. Dropped values are always reported.")
+    if st.button("▶ Run analysis", type="primary", key=f"st_run_{cid}"):
+        opts = {"alternative": alternative if alt_ok else "two-sided", "confidence": float(confidence), "drop_missing": bool(drop), "adjust_method": adjust}
+        try:
+            sr = run_statistical_test(key, texts, **opts)
+            persist_analysis(uid, cid, sr, f"stats:{key}", make_stat_dataset(key, texts, opts))
+            st.session_state[f"last_stat_{cid}"] = sr.to_dict()
+        except OncoError as exc:
+            st.session_state.pop(f"last_stat_{cid}", None)
+            st.error(str(exc))
+    last = st.session_state.get(f"last_stat_{cid}")
+    if last:
+        render_scientific_result(last, "stat")
+    # ---- reproducibility log --------------------------------------------------
+    with st.expander("🔁 Analysis log & re-run check (reproducibility)"):
+        with core_connect(DB_PATH) as conn:
+            items = AnalysisRepository(conn).list(uid, cid)
+        if not items:
+            st.caption("No archived analyses for this case yet.")
+            return
+        st.dataframe(pd.DataFrame(items)[["created_at", "module", "method", "status", "software_version", "validation_status", "input_checksum"]], hide_index=True)
+        stat_items = [i for i in items if i["module"] == "statistics"]
+        if stat_items:
+            choice = st.selectbox("Re-run an archived statistical analysis", [i["id"] for i in stat_items], key=f"rr_{cid}",
+                                  format_func=lambda i: next(f"{x['created_at']} · {x['method']}" for x in stat_items if x["id"] == i))
+            if st.button("Re-run from archived inputs and compare", key=f"rrb_{cid}"):
+                with core_connect(DB_PATH) as conn:
+                    stored = AnalysisRepository(conn).get(uid, choice)
+                    ds = DatasetRepository(conn).get(uid, stored["dataset_id"]) if stored and stored.get("dataset_id") else None
+                if not stored or not ds:
+                    st.error("The archived dataset is missing, so this analysis cannot be re-run. It is NOT claimed to be reproducible.")
+                else:
+                    try:
+                        cmp = compare_with_stored(stored["full_result"], rerun_statistical(ds["content"]))
+                        if cmp["reproduced"]:
+                            st.success("Reproduced: the re-run gives the same scientific content (numeric tolerance 1e-9).")
+                        else:
+                            st.error("NOT reproduced — differences: " + "; ".join(cmp["differences"][:8]))
+                        if cmp["environment_differences"]:
+                            st.warning(f"Environment differs from the original run: {cmp['environment_differences']}")
+                    except OncoError as exc:
+                        st.error(str(exc))
+
+
+# ---------------------------------------------------------------------------
 # MAIN
 # ---------------------------------------------------------------------------
 @st.cache_resource(show_spinner=False)
@@ -3403,16 +3590,18 @@ def main() -> None:
                     unsafe_allow_html=True)
         return
     try:
-        tabs = st.tabs(["🔬 Research Workspace", "🧊 3D Structure Viewer", "🤖 AI Co-Pilot", "🗂️ Cases & History", "📄 Reports & Export"])
+        tabs = st.tabs(["🔬 Research Workspace", "📊 Statistics", "🧊 3D Structure Viewer", "🤖 AI Co-Pilot", "🗂️ Cases & History", "📄 Reports & Export"])
         with tabs[0]:
             render_workspace(user, case)
         with tabs[1]:
-            render_viewer(user, case)
+            render_statistics(user, case)
         with tabs[2]:
-            render_copilot(user, case)
+            render_viewer(user, case)
         with tabs[3]:
-            render_cases(user, case)
+            render_copilot(user, case)
         with tabs[4]:
+            render_cases(user, case)
+        with tabs[5]:
             render_reports(user, case)
     except PermissionError as exc:
         st.error(str(exc))

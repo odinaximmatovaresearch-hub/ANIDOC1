@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+research_platform.db
+*.db
+backups/
+*.xlsx
+*.docx
+*.pdf
+.streamlit/secrets.toml
